@@ -1,0 +1,25 @@
+[package]
+name = "hawkins-app"
+description = "Hawkins desktop app: AWS FinOps dashboard for macOS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hawkins"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+hawkins-core.workspace = true
+hawkins-aws.workspace = true
+dioxus.workspace = true
+window-vibrancy.workspace = true
+tw_merge.workspace = true
+icons.workspace = true
+thiserror.workspace = true
+serde_json.workspace = true

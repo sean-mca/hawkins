@@ -1,0 +1,49 @@
+# `cargo deny check` gates every build (CLAUDE.md: Supply chain).
+
+[graph]
+targets = ["aarch64-apple-darwin"]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+  # paste is a build-time proc-macro reached only through dioxus-desktop -> image -> rav1e.
+  # Unmaintained, no known vulnerability, and we cannot remove it without dropping Dioxus.
+  { id = "RUSTSEC-2024-0436", reason = "unmaintained proc-macro deep in dioxus-desktop; no vulnerability" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unicode-3.0",
+  "MPL-2.0",
+  "BSL-1.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+  # CLAUDE.md: no OpenSSL, no libgit2.
+  # native-tls is allowed: dioxus-desktop requires it, and on macOS it uses Apple's
+  # Security.framework, not OpenSSL. TLS for AWS goes through rustls.
+  { name = "openssl" },
+  { name = "openssl-sys" },
+  { name = "git2" },
+  { name = "libgit2-sys" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,0 +1,2 @@
+# ".." keeps clippy's default list.
+doc-valid-idents = ["FinOps", "macOS", "IPv4", "CloudFormation", "CloudWatch", "DynamoDB", "ElastiCache", ".."]

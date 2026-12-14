@@ -1,0 +1,7 @@
+/target
+.DS_Store
+# Local tool state: agent settings, MCP config with local paths, GSD runtime database.
+.claude/
+.mcp.json
+.gsd/
+.bg-shell/

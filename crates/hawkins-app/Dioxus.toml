@@ -1,0 +1,16 @@
+# Settings for `dx bundle`. macOS on Apple silicon only.
+
+[application]
+name = "Hawkins"
+# dx finds tailwind.css next to this file and builds it into assets/tailwind.css
+# on serve and bundle (its default; the rust-ui repo uses the same layout).
+
+[bundle]
+identifier = "dev.hawkins.desktop"
+publisher = "Hawkins"
+category = "Finance"
+short_description = "AWS FinOps dashboard: cost, trend, and waste audit per SSO profile"
+copyright = "MIT"
+
+[bundle.macos]
+minimum_system_version = "13.0"

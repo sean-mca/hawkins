@@ -1,0 +1,72 @@
+[workspace]
+resolver = "3"
+# Explicit, not a glob: adding a crate means editing the file that holds the lints.
+# Every new member needs `[lints] workspace = true`.
+members = [
+  "crates/hawkins-core",
+  "crates/hawkins-aws",
+  "crates/hawkins-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT"
+publish = false          # also makes clippy::cargo_common_metadata skip the crate
+
+[profile.release]
+# Money sums must panic on overflow, not wrap.
+overflow-checks = true
+lto = "thin"
+codegen-units = 1
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+# Groups. priority -1 so the single-lint entries below (priority 0) override them.
+correctness = { level = "deny", priority = -1 }
+suspicious  = { level = "warn", priority = -1 }
+complexity  = { level = "warn", priority = -1 }
+perf        = { level = "warn", priority = -1 }
+style       = { level = "warn", priority = -1 }
+pedantic    = { level = "warn", priority = -1 }
+cargo       = { level = "warn", priority = -1 }
+# Locked by CLAUDE.md at forbid: no allow and no #[expect] can lower them.
+unwrap_used = "forbid"
+expect_used = "forbid"
+indexing_slicing = "forbid"
+# Every allow/expect needs a reason; outer #[allow] is denied.
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+undocumented_unsafe_blocks = "deny"
+# Carve-outs (rules/lint-pedantic-selective.md). Cargo rejects a `reason` key, so reasons are comments.
+# An arbitrary line-count threshold says nothing about correctness.
+too_many_lines = "allow"
+# The AWS SDK and Dioxus pull duplicate versions we cannot unify; cargo-deny reports them.
+multiple_crate_versions = "allow"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+
+[workspace.dependencies]
+hawkins-core = { path = "crates/hawkins-core", version = "=0.1.0" }
+hawkins-aws  = { path = "crates/hawkins-aws", version = "=0.1.0" }
+thiserror    = "=2.0.21"
+tokio        = { version = "1.54.2", default-features = false, features = ["rt", "sync"] }
+aws-config            = { version = "1.14.0", features = ["behavior-version-latest"] }
+aws-sdk-costexplorer  = "1.146.0"
+aws-sdk-budgets       = "1.137.0"
+aws-sdk-ec2           = "1.289.0"
+aws-sdk-sts           = "1.133.0"
+aws-sdk-cloudcontrol  = "1.126.0"
+aws-sdk-cloudformation = "1.146.0"
+serde        = { version = "1.0.230", features = ["derive"] }
+serde_json   = "1.0.157"
+dioxus          = { version = "=0.7.9", features = ["desktop"] }
+window-vibrancy = "0.8.1"
+# rust-ui component support (see crates/hawkins-app/src/ui/mod.rs).
+tw_merge        = { version = "=0.1.22", default-features = false }
+icons           = { version = "=0.19.0", default-features = false, features = ["dioxus"] }

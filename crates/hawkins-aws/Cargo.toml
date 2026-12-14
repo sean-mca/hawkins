@@ -1,0 +1,27 @@
+[package]
+name = "hawkins-aws"
+description = "AWS SDK calls for Hawkins: cost, budgets, trend, explore, and user-rule audit per SSO profile"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hawkins-core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+aws-config.workspace = true
+aws-sdk-costexplorer.workspace = true
+aws-sdk-budgets.workspace = true
+aws-sdk-ec2.workspace = true
+aws-sdk-sts.workspace = true
+aws-sdk-cloudcontrol.workspace = true
+aws-sdk-cloudformation.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
