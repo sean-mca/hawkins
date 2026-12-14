@@ -1414,15 +1414,23 @@ pub struct Finding {
     resource_id: String,
     resource_type: ResourceType,
     detail: String,
+    properties: Vec<(String, String)>,
 }
 
 impl Finding {
-    /// Builds a finding.
+    /// Builds a finding. `properties` is the resource as Cloud Control returned it; it is
+    /// kept flattened (see [`flatten_properties`]) so the app can show every value.
     ///
     /// # Errors
     ///
     /// Returns [`AuditError::Empty`] if `resource_id` is empty.
-    pub fn new(rule: &AuditRule, region: Region, resource_id: &str, detail: &str) -> Result<Self, AuditError> {
+    pub fn new(
+        rule: &AuditRule,
+        region: Region,
+        resource_id: &str,
+        detail: &str,
+        properties: &Value,
+    ) -> Result<Self, AuditError> {
         if resource_id.trim().is_empty() {
             return Err(AuditError::Empty("resource id"));
         }
@@ -1433,7 +1441,14 @@ impl Finding {
             resource_id: resource_id.to_owned(),
             resource_type: rule.resource_type.clone(),
             detail: detail.to_owned(),
+            properties: flatten_properties(properties),
         })
+    }
+
+    /// Every property of the resource as `(path, value)`, in path order.
+    #[must_use]
+    pub fn properties(&self) -> &[(String, String)] {
+        &self.properties
     }
 
     /// The rule that matched.
@@ -1471,6 +1486,56 @@ impl Finding {
     pub fn detail(&self) -> &str {
         &self.detail
     }
+}
+
+/// Most property rows kept per finding. A resource with more is cut off, with a last row
+/// saying how many were left out.
+pub const MAX_PROPERTY_ROWS: usize = 500;
+
+/// Flattens resource properties into `(path, value)` rows, using the same path forms a rule
+/// condition uses: `Field.Inner` and `List[0]`. Object keys come out sorted, so the order is
+/// stable. Empty objects and lists show as `{}` and `[]`.
+#[must_use]
+pub fn flatten_properties(props: &Value) -> Vec<(String, String)> {
+    fn walk(path: &str, value: &Value, out: &mut Vec<(String, String)>, total: &mut usize) {
+        match value {
+            Value::Object(map) if !map.is_empty() => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                for key in keys {
+                    let next = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+                    if let Some(inner) = map.get(key) {
+                        walk(&next, inner, out, total);
+                    }
+                }
+            }
+            Value::Array(items) if !items.is_empty() => {
+                for (i, inner) in items.iter().enumerate() {
+                    walk(&format!("{path}[{i}]"), inner, out, total);
+                }
+            }
+            // A bare value at the top has no path to show.
+            _ if path.is_empty() => {}
+            _ => {
+                *total = total.saturating_add(1);
+                if out.len() < MAX_PROPERTY_ROWS {
+                    let text = match value {
+                        Value::Object(_) => "{}".to_owned(),
+                        Value::Array(_) => "[]".to_owned(),
+                        other => display_value(other),
+                    };
+                    out.push((path.to_owned(), text));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut total = 0_usize;
+    walk("", props, &mut out, &mut total);
+    if total > out.len() {
+        out.push(("…".to_owned(), format!("{} more properties not shown", total - out.len())));
+    }
+    out
 }
 
 /// A part of the audit that failed.
@@ -1613,6 +1678,16 @@ mod tests {
             "Architectures": ["x86_64"],
             "Empty": [],
         })
+    }
+
+    #[test]
+    fn properties_flatten_to_sorted_paths() {
+        let props = json!({"Size": 8, "Tags": [{"Key": "Name", "Value": "web"}], "Empty": {}, "Ebs": {"Iops": 3000, "Type": "gp3"}});
+        let rows = flatten_properties(&props);
+        let paths: Vec<&str> = rows.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, ["Ebs.Iops", "Ebs.Type", "Empty", "Size", "Tags[0].Key", "Tags[0].Value"]);
+        assert_eq!(rows.get(2).map(|(_, v)| v.as_str()), Some("{}"));
+        assert_eq!(rows.get(5).map(|(_, v)| v.as_str()), Some("web"));
     }
 
     #[test]

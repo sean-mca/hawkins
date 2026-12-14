@@ -1,17 +1,16 @@
-//! Pieces every view shares: load errors, card frames, CSV export, stats, and number helpers.
+//! Pieces every page shares: load errors, containers, CSV export, stats, and number helpers.
 //! Built from the rust-ui components in [`crate::ui`].
-
-use std::path::PathBuf;
 
 use dioxus::prelude::*;
 use hawkins_aws::FetchError;
 use hawkins_core::{AccountId, CalendarError, Date, ProfileName, Usd, format_permille};
 
+use crate::nav::FlashKind;
+
 use crate::export;
 use crate::ui::alert::{Alert, AlertDescription, AlertTitle, AlertVariant};
-use crate::ui::badge::{Badge, BadgeVariant};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
-use crate::ui::card::{Card, CardAction, CardContent, CardHeader, CardTitle};
+use crate::ui::card::{Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle};
 use crate::ui::spinner::Spinner;
 
 /// A load failure, ready to show.
@@ -49,108 +48,120 @@ impl From<CalendarError> for Problem {
 pub(crate) struct Loaded<T> {
     pub(crate) account: AccountId,
     pub(crate) value: T,
-    /// Built once per load, so the export button has nothing to compute.
+    /// Built once per load, so export has nothing to compute.
     pub(crate) csv: String,
 }
 
-/// CSV ready to save from a loaded card.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CsvExport {
-    pub(crate) view: &'static str,
-    pub(crate) body: String,
-}
-
-/// Keeps this card's CSV in [`AppState::exports`] while it is loaded, so the page's
-/// "Export all" button can join every profile into one file. A card that is loading or
-/// failed has no entry.
-pub(crate) fn use_publish_csv<T: 'static>(
-    view: &'static str,
-    profile: ProfileName,
-    data: Resource<Result<Loaded<T>, Problem>>,
-) {
-    let mut exports = use_context::<crate::AppState>().exports;
-    use_effect(move || {
-        let csv = match &*data.read() {
-            Some(Ok(loaded)) => Some(loaded.csv.clone()),
-            _ => None,
-        };
-        let key = (view, profile.clone());
-        let mut map = exports.write();
-        match csv {
-            Some(csv) => {
-                map.insert(key, csv);
-            }
-            None => {
-                map.remove(&key);
-            }
-        }
-    });
-}
-
-/// Renders a card for a per-profile load: header with account and export, then the body.
-pub(crate) fn card<T>(
-    profile: &ProfileName,
-    view: &'static str,
-    data: Option<&Result<Loaded<T>, Problem>>,
-    body: impl FnOnce(&T) -> Element,
+/// A shadcn card used as a Cloudscape "container": a title, optional count and actions,
+/// then the content.
+#[component]
+pub(crate) fn Container(
+    #[props(into)] title: String,
+    #[props(into, optional)] description: Option<String>,
+    #[props(optional)] actions: Option<Element>,
+    children: Element,
 ) -> Element {
-    let (account, export, content) = match data {
-        None => (None, None, rsx! { Loading {} }),
-        Some(Err(problem)) => (None, None, rsx! { ProblemView { problem: problem.clone() } }),
-        Some(Ok(loaded)) => (
-            Some(loaded.account.clone()),
-            Some(CsvExport { view, body: loaded.csv.clone() }),
-            body(&loaded.value),
-        ),
-    };
     rsx! {
         Card {
-            CardHeader { class: "flex flex-row items-center justify-between gap-3",
-                CardTitle { class: "text-base", "{profile}" }
-                CardAction { class: "flex items-center gap-2",
-                    if let Some(account) = account {
-                        Badge { variant: BadgeVariant::Outline, class: "font-mono selectable", "{account}" }
-                    }
-                    if let Some(export) = export {
-                        ExportButton { name: profile.to_string(), export }
+            CardHeader { class: "flex flex-row items-start justify-between gap-3",
+                div { class: "flex min-w-0 flex-col gap-1",
+                    CardTitle { class: "text-base", "{title}" }
+                    if let Some(text) = description {
+                        CardDescription { "{text}" }
                     }
                 }
+                if let Some(actions) = actions {
+                    CardAction { class: "flex flex-wrap items-center gap-2", {actions} }
+                }
             }
-            CardContent { class: "flex flex-col gap-4", {content} }
+            CardContent { class: "flex flex-col gap-4", {children} }
         }
     }
 }
 
-/// Saves a CSV and shows where it went. `name` goes in the file name.
-#[component]
-pub(crate) fn ExportButton(
-    name: String,
-    export: CsvExport,
-    #[props(into, default = "Export CSV".to_owned())] text: String,
-    #[props(into, optional)] title: Option<String>,
-) -> Element {
-    let mut status = use_signal(|| None::<Result<PathBuf, String>>);
-    let save = move |_| {
-        let result = Date::today_utc()
-            .map_err(|e| e.to_string())
-            .and_then(|today| export::save_csv(export.view, &name, today, &export.body).map_err(|e| e.to_string()));
-        status.set(Some(result));
-    };
-    rsx! {
-        match status() {
-            None => rsx! {},
-            Some(Ok(path)) => rsx! {
-                Button {
-                    variant: ButtonVariant::Link,
-                    size: ButtonSize::Sm,
-                    title: "{path.display()}",
-                    onclick: move |_| export::reveal_in_finder(&path),
-                    "Saved. Show in Finder"
-                }
-            },
-            Some(Err(e)) => rsx! { span { class: "text-xs text-destructive selectable", "{e}" } },
+/// Joins `parts` into one CSV, saves it to Downloads, and reports the result in the
+/// message bar. `name` goes in the file name (a profile, or `all-profiles`).
+pub(crate) fn save_export(state: &crate::AppState, view: &str, name: &str, parts: &[&str]) {
+    let result = hawkins_core::export::combine_csv(parts.iter().copied())
+        .map_err(|e| e.to_string())
+        .and_then(|body| {
+            let today = Date::today_utc().map_err(|e| e.to_string())?;
+            export::save_csv(view, name, today, &body).map_err(|e| e.to_string())
+        });
+    match result {
+        Ok(path) => {
+            let file = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            state.flash(FlashKind::Success, format!("Saved {file} to Downloads."), Some(path));
         }
-        Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, title, onclick: save, "{text}" }
+        Err(e) => state.flash(FlashKind::Error, format!("Export failed: {e}"), None),
+    }
+}
+
+/// The "Export CSV" button for a page's data: every loaded profile in one file.
+#[component]
+pub(crate) fn ExportCsv(
+    view: &'static str,
+    profiles: Vec<ProfileName>,
+    parts: Vec<String>,
+    #[props(into, default = "Export CSV".to_owned())] text: String,
+) -> Element {
+    let state = use_context::<crate::AppState>();
+    let name = match profiles.as_slice() {
+        [one] => one.to_string(),
+        _ => "all-profiles".to_owned(),
+    };
+    let ready = parts.len();
+    let title = format!("One CSV with {ready} of {} profiles", profiles.len());
+    rsx! {
+        Button {
+            variant: ButtonVariant::Outline,
+            size: ButtonSize::Sm,
+            disabled: parts.is_empty(),
+            title,
+            onclick: move |_| {
+                let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+                save_export(&state, view, &name, &refs);
+            },
+            "{text}"
+        }
+    }
+}
+
+/// [`ProfilePick`] value meaning "every profile".
+pub(crate) const ALL_PROFILES: &str = "*";
+
+/// True if `profile` passes a [`ProfilePick`] value.
+pub(crate) fn profile_matches(pick: &str, profile: &ProfileName) -> bool {
+    pick == ALL_PROFILES || profile.as_str() == pick
+}
+
+/// Narrows a table to one profile, or shows all of them.
+#[component]
+pub(crate) fn ProfilePick(profiles: Vec<ProfileName>, value: Signal<String>) -> Element {
+    let mut value = value;
+    let mut options = vec![(ALL_PROFILES.to_owned(), "All profiles".to_owned())];
+    options.extend(profiles.iter().map(|p| (p.to_string(), p.to_string())));
+    rsx! {
+        Choice { value: value(), options, class: "w-48", on_pick: move |key: String| value.set(key) }
+    }
+}
+
+/// Adds amounts. A sum too large for [`Usd`] stops growing instead of failing.
+pub(crate) fn sum_usd(amounts: impl IntoIterator<Item = Usd>) -> Usd {
+    amounts.into_iter().fold(Usd::ZERO, |sum, a| sum.checked_add(a).unwrap_or(sum))
+}
+
+/// Text that acts as a link to another page or an action.
+#[component]
+pub(crate) fn TextLink(onclick: EventHandler<MouseEvent>, #[props(into, optional)] title: Option<String>, children: Element) -> Element {
+    rsx! {
+        button {
+            r#type: "button",
+            class: "max-w-full truncate text-left font-medium underline-offset-4 hover:underline",
+            title,
+            onclick: move |e| onclick.call(e),
+            {children}
+        }
     }
 }
 

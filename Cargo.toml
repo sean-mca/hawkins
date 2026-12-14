@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.97.1"
 license = "MIT"
@@ -52,8 +52,8 @@ multiple_crate_versions = "allow"
 broken_intra_doc_links = "deny"
 
 [workspace.dependencies]
-hawkins-core = { path = "crates/hawkins-core", version = "=0.1.0" }
-hawkins-aws  = { path = "crates/hawkins-aws", version = "=0.1.0" }
+hawkins-core = { path = "crates/hawkins-core", version = "=0.2.0" }
+hawkins-aws  = { path = "crates/hawkins-aws", version = "=0.2.0" }
 thiserror    = "=2.0.21"
 tokio        = { version = "1.54.2", default-features = false, features = ["rt", "sync"] }
 aws-config            = { version = "1.14.0", features = ["behavior-version-latest"] }
@@ -67,6 +67,8 @@ serde        = { version = "1.0.230", features = ["derive"] }
 serde_json   = "1.0.157"
 dioxus          = { version = "=0.7.9", features = ["desktop"] }
 window-vibrancy = "0.8.1"
+# join_all: load every picked profile at once.
+futures-util    = { version = "=0.3.34", default-features = false, features = ["alloc"] }
 # rust-ui component support (see crates/hawkins-app/src/ui/mod.rs).
 tw_merge        = { version = "=0.1.22", default-features = false }
 icons           = { version = "=0.19.0", default-features = false, features = ["dioxus"] }

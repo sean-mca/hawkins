@@ -144,7 +144,7 @@ async fn scan(
             };
             out.checked = out.checked.saturating_add(1);
             if rule.matches(&props, today) {
-                let finding = Finding::new(rule, region.clone(), id, &rule.describe(&props))
+                let finding = Finding::new(rule, region.clone(), id, &rule.describe(&props), &props)
                     .map_err(|e| FetchError::bad_data(profile, OP_LIST, e.to_string()))?;
                 out.findings.push(finding);
             }

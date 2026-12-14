@@ -3,13 +3,13 @@
 A macOS desktop app for AWS FinOps, written in Rust with [Dioxus](https://dioxuslabs.com).
 Inspired by [aws-finops-dashboard](https://github.com/ravikiranvm/aws-finops-dashboard).
 
-- **Cost**: this month vs last month, by service, plus budgets.
-- **Trend**: total cost for the last six months.
-- **Explore**: your own Cost Explorer query. Group by any dimension or tag, filter, pick dates, daily or monthly, five cost types.
-- **Audit**: rules you write. Any CloudFormation resource type, any regions, conditions on any property. Read through the Cloud Control API.
-- **CSV export** on every card, and one file for all profiles.
+- **Overview**: this month vs last month, six months of cost, top services, and budgets. Click a month or a service to explore it.
+- **Explore**: your own Cost Explorer query. Group by any dimension or tag, filter (is / is not), pick dates, daily or monthly, five cost types. Save queries and pick one to open first.
+- **Audit**: every resource that matches a rule you wrote, in one table. Filter by rule, profile, region, or type; click a row for all its properties.
+- **Audit rules**: any CloudFormation resource type, any regions, conditions on any property. Read through the Cloud Control API. Start blank or from a template.
+- **CSV export** for every table, all picked profiles in one file.
 
-It uses your AWS CLI profiles, SSO included. Pick one or more profiles in the sidebar.
+It uses your AWS CLI profiles, SSO included. Pick one or more profiles at the top of the window; every page shows them together with a Profile column.
 
 macOS on Apple silicon only.
 

@@ -1,18 +1,23 @@
-//! Saved audit rules.
+//! Saved settings: audit rules (`audit.json`) and Explore queries (`queries.json`).
 //!
-//! Stored as JSON in `~/Library/Application Support/Hawkins/audit.json`. The file is read
-//! through [`AuditConfig`]'s own validation, so a bad file is reported, never half used.
+//! Stored as JSON in `~/Library/Application Support/Hawkins/`. Each file is read through its
+//! type's own validation, so a bad file is reported, never half used, and never overwritten
+//! on its own.
 
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
-use hawkins_core::AuditConfig;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use thiserror::Error;
 
 const DIR: &str = "Library/Application Support/Hawkins";
-const FILE: &str = "audit.json";
+/// Audit rules, read as [`hawkins_core::AuditConfig`].
+pub(crate) const RULES: &str = "audit.json";
+/// Saved Explore queries, read as [`hawkins_core::QueryBook`].
+pub(crate) const QUERIES: &str = "queries.json";
 
-/// Why rules could not be read or saved.
+/// Why a settings file could not be read or saved.
 #[derive(Debug, Error)]
 pub(crate) enum StoreError {
     /// `HOME` is not set.
@@ -25,8 +30,8 @@ pub(crate) enum StoreError {
         #[source]
         source: std::io::Error,
     },
-    /// The file is not a valid rule file (for example, one from an older Hawkins).
-    #[error("{path} is not a valid rule file")]
+    /// The file is not valid (for example, one from a newer Hawkins).
+    #[error("{path} is not a valid Hawkins settings file")]
     Parse {
         path: PathBuf,
         #[source]
@@ -39,8 +44,8 @@ pub(crate) enum StoreError {
         #[source]
         source: std::io::Error,
     },
-    /// The rules could not be turned into JSON.
-    #[error("could not encode rules")]
+    /// The settings could not be turned into JSON.
+    #[error("could not encode settings")]
     Encode(#[source] serde_json::Error),
 }
 
@@ -56,46 +61,47 @@ pub(crate) fn describe(e: &StoreError) -> String {
     text
 }
 
-fn file_path() -> Result<PathBuf, StoreError> {
+fn file_path(file: &str) -> Result<PathBuf, StoreError> {
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).ok_or(StoreError::NoHome)?;
-    Ok(Path::new(&home).join(DIR).join(FILE))
+    Ok(Path::new(&home).join(DIR).join(file))
 }
 
-/// Reads saved rules. No file means no rules.
+/// Reads a settings file. No file means the default (no rules, no saved queries).
 ///
 /// # Errors
 ///
-/// Returns a [`StoreError`] if the file cannot be read or is not a valid rule file.
-pub(crate) fn load() -> Result<AuditConfig, StoreError> {
-    load_from(&file_path()?)
+/// Returns a [`StoreError`] if the file cannot be read or is not valid.
+pub(crate) fn load<T: DeserializeOwned + Default>(file: &str) -> Result<T, StoreError> {
+    load_from(&file_path(file)?)
 }
 
-fn load_from(path: &Path) -> Result<AuditConfig, StoreError> {
+fn load_from<T: DeserializeOwned + Default>(path: &Path) -> Result<T, StoreError> {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).map_err(|source| StoreError::Parse { path: path.to_path_buf(), source }),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(AuditConfig::default()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
         Err(source) => Err(StoreError::Read { path: path.to_path_buf(), source }),
     }
 }
 
-/// Saves rules. Writes a temporary file first, then renames it over the old one, so a crash
-/// never leaves a half-written file.
+/// Saves a settings file. Writes a temporary file first, then renames it over the old one,
+/// so a crash never leaves a half-written file.
 ///
 /// # Errors
 ///
 /// Returns a [`StoreError`] if the folder or file cannot be written.
-pub(crate) fn save(config: &AuditConfig) -> Result<PathBuf, StoreError> {
-    let path = file_path()?;
-    save_to(&path, config)?;
+pub(crate) fn save<T: Serialize>(file: &str, value: &T) -> Result<PathBuf, StoreError> {
+    let path = file_path(file)?;
+    save_to(&path, value)?;
     Ok(path)
 }
 
-fn save_to(path: &Path, config: &AuditConfig) -> Result<(), StoreError> {
+fn save_to<T: Serialize>(path: &Path, value: &T) -> Result<(), StoreError> {
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     std::fs::create_dir_all(&dir).map_err(|source| StoreError::Write { path: dir.clone(), source })?;
-    let mut body = serde_json::to_string_pretty(config).map_err(StoreError::Encode)?;
+    let mut body = serde_json::to_string_pretty(value).map_err(StoreError::Encode)?;
     body.push('\n');
-    let temp = dir.join(format!("{FILE}.tmp"));
+    let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let temp = dir.join(format!("{name}.tmp"));
     let write = || -> std::io::Result<()> {
         let mut file = std::fs::File::create(&temp)?;
         file.write_all(body.as_bytes())?;
@@ -105,19 +111,20 @@ fn save_to(path: &Path, config: &AuditConfig) -> Result<(), StoreError> {
     std::fs::rename(&temp, path).map_err(|source| StoreError::Write { path: path.to_path_buf(), source })
 }
 
-/// Moves an unreadable rule file aside to a free `audit.json.bak` name, so the user can start
+/// Moves an unreadable settings file aside to a free `NAME.bak` name, so the user can start
 /// fresh without losing it. Returns where it went.
 ///
 /// # Errors
 ///
 /// Returns a [`StoreError`] if the file cannot be moved.
-pub(crate) fn set_aside() -> Result<PathBuf, StoreError> {
-    set_aside_at(&file_path()?)
+pub(crate) fn set_aside(file: &str) -> Result<PathBuf, StoreError> {
+    set_aside_at(&file_path(file)?)
 }
 
 fn set_aside_at(path: &Path) -> Result<PathBuf, StoreError> {
+    let file = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     for n in 1..=999_u32 {
-        let name = if n == 1 { format!("{FILE}.bak") } else { format!("{FILE}.{n}.bak") };
+        let name = if n == 1 { format!("{file}.bak") } else { format!("{file}.{n}.bak") };
         let target = path.with_file_name(name);
         if target.exists() {
             continue;
@@ -131,7 +138,7 @@ fn set_aside_at(path: &Path) -> Result<PathBuf, StoreError> {
 
 #[cfg(test)]
 mod tests {
-    use hawkins_core::{AuditRule, example_rules};
+    use hawkins_core::{AuditConfig, AuditRule, QueryBook, example_rules};
 
     use super::*;
 
@@ -155,23 +162,27 @@ mod tests {
     #[test]
     fn rules_round_trip_through_the_file() {
         let dir = TempDir::new("round-trip");
-        let path = dir.0.join(FILE);
-        assert_eq!(load_from(&path).ok(), Some(AuditConfig::default()), "no file means no rules");
+        let path = dir.0.join(RULES);
+        assert_eq!(load_from::<AuditConfig>(&path).ok(), Some(AuditConfig::default()), "no file means no rules");
         let rules: Result<Vec<_>, _> = example_rules().iter().map(AuditRule::new).collect();
         let Some(config) = rules.ok().and_then(|r| AuditConfig::new(r).ok()) else { panic!("examples valid") };
         assert!(save_to(&path, &config).is_ok());
-        assert_eq!(load_from(&path).ok(), Some(config));
+        assert_eq!(load_from::<AuditConfig>(&path).ok(), Some(config));
+        let queries = dir.0.join(QUERIES);
+        assert_eq!(load_from::<QueryBook>(&queries).ok(), Some(QueryBook::default()), "no file means no queries");
+        assert!(save_to(&queries, &QueryBook::default()).is_ok());
+        assert_eq!(load_from::<QueryBook>(&queries).ok(), Some(QueryBook::default()));
     }
 
     #[test]
     fn a_bad_file_is_reported_and_can_be_set_aside() {
         let dir = TempDir::new("bad-file");
-        let path = dir.0.join(FILE);
+        let path = dir.0.join(RULES);
         assert!(std::fs::create_dir_all(&dir.0).is_ok());
         assert!(std::fs::write(&path, r#"{"disabled":[],"limits":{}}"#).is_ok());
-        assert!(matches!(load_from(&path), Err(StoreError::Parse { .. })));
+        assert!(matches!(load_from::<AuditConfig>(&path), Err(StoreError::Parse { .. })));
         let Ok(moved) = set_aside_at(&path) else { panic!("moves") };
         assert!(moved.ends_with("audit.json.bak"));
-        assert_eq!(load_from(&path).ok(), Some(AuditConfig::default()));
+        assert_eq!(load_from::<AuditConfig>(&path).ok(), Some(AuditConfig::default()));
     }
 }

@@ -1,3 +1,5 @@
+//! Local change: `TableRow` takes an optional `onclick`, for rows that open details.
+
 use dioxus::prelude::*;
 use tw_merge::tw_merge;
 
@@ -31,6 +33,7 @@ pub fn TableBody(#[props(into, optional)] class: Option<String>, children: Eleme
 pub fn TableRow(
     #[props(into, optional)] class: Option<String>,
     #[props(into, optional)] data_state: Option<String>,
+    #[props(optional)] onclick: Option<EventHandler<MouseEvent>>,
     children: Element,
 ) -> Element {
     let merged = tw_merge!(
@@ -41,6 +44,11 @@ pub fn TableRow(
         tr {
             class: "{merged}",
             "data-state": data_state.as_deref(),
+            onclick: move |e| {
+                if let Some(handler) = onclick {
+                    handler.call(e);
+                }
+            },
             {children}
         }
     }

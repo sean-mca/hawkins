@@ -73,7 +73,12 @@ pub(crate) fn ColumnChart(
     /// Read by screen readers.
     #[props(into)]
     label: String,
+    /// Called with the period index when a column is clicked. Columns look clickable only
+    /// when this is set.
+    #[props(optional)]
+    on_select: Option<EventHandler<usize>>,
 ) -> Element {
+    let clickable = on_select.is_some();
     let mut width = use_signal(|| 0.0_f64);
     let mut hovered = use_signal(|| None::<usize>);
 
@@ -182,7 +187,13 @@ pub(crate) fn ColumnChart(
                                 width: "{slot}",
                                 height: "{base}",
                                 fill: "transparent",
+                                style: if clickable { "cursor: pointer" } else { "" },
                                 onmouseenter: move |_| hovered.set(Some(i)),
+                                onclick: move |_| {
+                                    if let Some(handler) = &on_select {
+                                        handler.call(i);
+                                    }
+                                },
                             }
                         }
                     }

@@ -284,7 +284,7 @@ mod tests {
         };
         let Ok(rule) = AuditRule::new(&draft) else { panic!("rule valid") };
         let Ok(region) = Region::new("eu-west-1") else { panic!("region valid") };
-        let finding = Finding::new(&rule, region, "vol-1", "Size=8, Name=HYPERLINK(\"x\")");
+        let finding = Finding::new(&rule, region, "vol-1", "Size=8, Name=HYPERLINK(\"x\")", &serde_json::Value::Null);
         let Ok(finding) = finding else { panic!("finding valid") };
         let report = AuditReport::new(vec![finding], BTreeSet::new(), 1, Vec::new());
         let csv = audit_csv(&profile, &account, &report);
@@ -295,7 +295,7 @@ mod tests {
         );
 
         let Ok(region) = Region::new("eu-west-1") else { panic!("region valid") };
-        let Ok(bad) = Finding::new(&rule, region, "vol-2", "=cmd|' /C calc'!A0") else { panic!("finding valid") };
+        let Ok(bad) = Finding::new(&rule, region, "vol-2", "=cmd|' /C calc'!A0", &serde_json::Value::Null) else { panic!("finding valid") };
         let report = AuditReport::new(vec![bad], BTreeSet::new(), 1, Vec::new());
         let csv = audit_csv(&profile, &account, &report);
         assert!(csv.contains(",'=cmd|' /C calc'!A0\r\n"), "{csv}");

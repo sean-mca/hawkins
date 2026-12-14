@@ -1,9 +1,13 @@
-//! Audit rules view: the user decides what the audit looks for.
+//! Audit rules, as a resource list: the user decides what the audit looks for.
+//!
+//! Pages: the rule list (turn rules on or off, reorder, and act on the selected rule),
+//! Create rule (blank or from a template), a rule's page (what it checks and what it last
+//! found), and Edit rule. Leaving a form with changes asks first; deleting asks first.
 //!
 //! A rule is any AWS resource type, the regions to look in, and conditions on the resource's
-//! properties. Rules are saved to disk as soon as they change, and the Audit view re-runs.
-//! Nothing here calls AWS except the optional helpers: the resource type list and a type's
-//! property list, both read from the CloudFormation registry with the first picked profile.
+//! properties. Nothing here calls AWS except the optional helpers: the resource type list and
+//! a type's property list, both read from the CloudFormation registry with the first picked
+//! profile.
 
 use std::collections::BTreeSet;
 
@@ -14,22 +18,35 @@ use hawkins_core::{
     ResourceType, RuleDraft, RuleId, ValueKind, example_rules,
 };
 
-use crate::AppState;
-use crate::rules_store;
-use crate::shared::{Loading, Problem, ProblemView};
+use crate::audit::AuditFilter;
+use crate::feed::snapshot;
+use crate::nav::{Crumbs, Page, PageHeader};
+use crate::shared::{Choice, Container, Loading, Problem, ProblemView, TextLink};
+use crate::store;
 use crate::ui::alert::{Alert, AlertDescription, AlertTitle, AlertVariant};
+use crate::ui::alert_dialog::{
+    AlertDialog, AlertDialogAction, AlertDialogClose, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
+    AlertDialogHeader, AlertDialogTitle,
+};
 use crate::ui::badge::{Badge, BadgeVariant};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
-use crate::ui::card::{Card, CardAction, CardContent, CardDescription, CardFooter, CardHeader, CardTitle};
+use crate::ui::card::{Card, CardContent};
+use crate::ui::checkbox::Checkbox;
+use crate::ui::collapsible::{Collapsible, CollapsibleContent, CollapsibleTrigger};
 use crate::ui::empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle};
 use crate::ui::input::Input;
 use crate::ui::label::Label;
 use crate::ui::select::{Select, SelectContent, SelectGroup, SelectOption, SelectTrigger, SelectValue};
-use crate::ui::separator::Separator;
 use crate::ui::switch::Switch;
+use crate::ui::table::{Table, TableBody, TableCell, TableHead, TableHeader, TableRow, TableWrapper};
 use crate::ui::textarea::Textarea;
+use crate::{AppState, Feeds};
 
-/// Common regions offered as suggestions. Any valid region code can be typed.
+/// Findings listed on a rule's page. "Open in Audit" shows all of them.
+const RULE_PAGE_FINDINGS: usize = 20;
+/// Template value meaning "start blank".
+const BLANK: &str = "";
+
 const REGION_HINTS: [&str; 17] = [
     "us-east-1",
     "us-east-2",
@@ -162,7 +179,7 @@ fn split_list(text: &str) -> Vec<String> {
 
 /// Saves the new rules to disk, then makes them current. On a write error nothing changes.
 fn commit(mut state: AppState, config: AuditConfig) -> Result<(), String> {
-    rules_store::save(&config).map_err(|e| rules_store::describe(&e))?;
+    store::save(store::RULES, &config).map_err(|e| store::describe(&e))?;
     state.audit_config.set(config);
     state.config_problem.set(None);
     Ok(())
@@ -197,131 +214,242 @@ fn regions_text(rule: &AuditRule) -> String {
     }
 }
 
-#[component]
-pub(crate) fn RulesView(picked: Vec<ProfileName>) -> Element {
-    let state = use_context::<AppState>();
-    let mut editing = use_signal(|| None::<Editing>);
-    let mut status = use_signal(|| None::<Result<String, String>>);
-    let config = state.audit_config.read().clone();
-    let helper_profile = picked.first().cloned();
-
-    let mut apply = move |next: Result<AuditConfig, String>, done: &str| {
-        let result = next.and_then(|c| commit(state, c));
-        status.set(Some(result.map(|()| done.to_owned())));
-    };
-
-    let add_examples = {
-        let config = config.clone();
-        move || {
-            let taken = config.ids();
-            let mut next = config.clone();
-            let mut added = 0_usize;
-            for draft in example_rules() {
-                let Ok(rule) = AuditRule::new(&draft) else { continue };
-                if taken.contains(rule.id()) {
-                    continue;
-                }
-                match next.with_rule(None, rule) {
-                    Ok(c) => {
-                        next = c;
-                        added += 1;
-                    }
-                    Err(e) => {
-                        status.set(Some(Err(e.to_string())));
-                        return;
-                    }
-                }
-            }
-            apply(Ok(next), &format!("Added {added} example rules. Edit or delete any of them."));
+/// Findings per rule from the latest audit, summed over profiles. `None` if no audit ran.
+fn last_counts(feeds: &Feeds) -> Option<std::collections::BTreeMap<RuleId, usize>> {
+    let (batch, _) = snapshot(&feeds.audit);
+    let batch = batch?;
+    let mut counts = std::collections::BTreeMap::new();
+    for (_, l) in batch.loaded() {
+        for rule in l.value.rules_run() {
+            counts.entry(rule.clone()).or_insert(0_usize);
         }
-    };
+        for (rule, n) in l.value.count_by_rule() {
+            *counts.entry(rule).or_insert(0) += n;
+        }
+    }
+    Some(counts)
+}
+
+/// Saves the change, then shows `done` in the message bar, or why it failed.
+fn apply(state: &AppState, next: Result<AuditConfig, String>, done: &str) -> bool {
+    match next.and_then(|c| commit(*state, c)) {
+        Ok(()) => {
+            state.success(done);
+            true
+        }
+        Err(e) => {
+            state.error(format!("Not saved: {e}"));
+            false
+        }
+    }
+}
+
+/// The rule list.
+#[component]
+pub(crate) fn RulesPage() -> Element {
+    let state = use_context::<AppState>();
+    let feeds = use_context::<Feeds>();
+    let mut selected = use_signal(|| None::<RuleId>);
+    let mut confirm_delete = use_signal(|| false);
+    let config = state.audit_config.read().clone();
+    let counts = last_counts(&feeds);
+    // A selection of a rule that no longer exists means nothing is selected.
+    let current = selected().filter(|id| config.get(id).is_some());
+    let picked_rule = current.as_ref().and_then(|id| config.get(id)).cloned();
+    let index = current.as_ref().and_then(|id| config.rules().iter().position(|r| r.id() == id));
+    let last_index = config.rules().len().saturating_sub(1);
+
+    let (up_cfg, down_cfg, del_cfg) = (config.clone(), config.clone(), config.clone());
+    let (edit_id, copy_id, up_id, down_id, del_id) =
+        (current.clone(), current.clone(), current.clone(), current.clone(), current.clone());
 
     rsx! {
-        div { class: "flex flex-col gap-4",
-            if let Some(problem) = (state.config_problem)() {
-                BadFile { problem }
-            }
-            Card {
-                CardHeader { class: "flex flex-row items-center justify-between gap-3",
-                    div {
-                        CardTitle { class: "text-base", "Your rules" }
-                        CardDescription {
-                            "{config.enabled().count()} of {config.rules().len()} on. Changes save right away and the Audit view re-runs."
+        PageHeader {
+            title: "Audit rules",
+            description: "{config.enabled().count()} of {config.rules().len()} on. Hawkins checks only what these rules ask for.",
+            actions: rsx! {
+                Button {
+                    variant: ButtonVariant::Ghost,
+                    size: ButtonSize::IconSm,
+                    disabled: index.is_none_or(|i| i == 0),
+                    title: "Move up",
+                    onclick: move |_| {
+                        if let Some(id) = &up_id {
+                            apply(&state, Ok(up_cfg.moved(id, true)), "Moved up.");
                         }
-                    }
-                    CardAction { class: "flex gap-2",
-                        Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: {
-                            let mut add = add_examples.clone();
-                            move |_| add()
-                        }, "Add examples" }
-                        Button {
-                            size: ButtonSize::Sm,
-                            onclick: move |_| {
-                                editing.set(Some(Editing::new_rule()));
-                                status.set(None);
-                            },
-                            "New rule"
-                        }
-                    }
-                }
-                CardContent { class: "flex flex-col gap-1",
-                    match status() {
-                        None => rsx! {},
-                        Some(Ok(text)) => rsx! { p { class: "pb-2 text-xs text-success", "{text}" } },
-                        Some(Err(text)) => rsx! { p { class: "pb-2 text-xs text-destructive selectable", "{text}" } },
-                    }
-                    if config.rules().is_empty() {
-                        Empty {
-                            EmptyHeader {
-                                EmptyTitle { "No rules yet" }
-                                EmptyDescription {
-                                    "A rule picks an AWS resource type, such as AWS::EC2::Volume, and the property "
-                                    "values that count as waste. Start with New rule, or add the examples and change them."
-                                }
-                            }
-                            EmptyContent {
-                                Button {
-                                    variant: ButtonVariant::Outline,
-                                    onclick: {
-                                        let mut add = add_examples.clone();
-                                        move |_| add()
-                                    },
-                                    "Add examples"
-                                }
-                            }
-                        }
-                    }
-                    for (index, rule) in config.rules().iter().enumerate() {
-                        RuleRow {
-                            key: "{rule.id()}",
-                            rule: rule.clone(),
-                            first: index == 0,
-                            last: index + 1 == config.rules().len(),
-                            on_edit: move |rule: AuditRule| {
-                                editing.set(Some(Editing::from_draft(Some(rule.id().clone()), &rule.to_draft())));
-                                status.set(None);
-                            },
-                            on_copy: move |rule: AuditRule| {
-                                let mut copy = Editing::from_draft(None, &rule.to_draft());
-                                copy.name = format!("{} (copy)", copy.name);
-                                editing.set(Some(copy));
-                                status.set(None);
-                            },
-                            on_change: move |(next, done): (AuditConfig, String)| apply(Ok(next), &done),
-                        }
-                    }
-                }
-            }
-            if let Some(current) = editing() {
-                RuleEditor {
-                    key: "{current.original.as_ref().map_or(\"new\", RuleId::as_str)}",
-                    start: current,
-                    profile: helper_profile,
-                    on_cancel: move |()| editing.set(None),
-                    on_saved: move |name: String| {
-                        editing.set(None);
-                        status.set(Some(Ok(format!("Saved {name}."))));
                     },
+                    "↑"
+                }
+                Button {
+                    variant: ButtonVariant::Ghost,
+                    size: ButtonSize::IconSm,
+                    disabled: index.is_none_or(|i| i >= last_index),
+                    title: "Move down",
+                    onclick: move |_| {
+                        if let Some(id) = &down_id {
+                            apply(&state, Ok(down_cfg.moved(id, false)), "Moved down.");
+                        }
+                    },
+                    "↓"
+                }
+                Button {
+                    variant: ButtonVariant::Outline,
+                    size: ButtonSize::Sm,
+                    disabled: current.is_none(),
+                    onclick: move |_| { if let Some(id) = edit_id.clone() { state.go(Page::RuleEdit(id)); } },
+                    "Edit"
+                }
+                Button {
+                    variant: ButtonVariant::Outline,
+                    size: ButtonSize::Sm,
+                    disabled: current.is_none(),
+                    onclick: move |_| { if let Some(id) = copy_id.clone() { state.go(Page::RuleCreate(Some(id))); } },
+                    "Duplicate"
+                }
+                Button {
+                    variant: ButtonVariant::Outline,
+                    size: ButtonSize::Sm,
+                    disabled: current.is_none(),
+                    onclick: move |_| confirm_delete.set(true),
+                    "Delete"
+                }
+                Button { size: ButtonSize::Sm, onclick: move |_| state.go(Page::RuleCreate(None)), "Create rule" }
+            },
+        }
+        if let Some(problem) = (state.config_problem)() {
+            BadFile { problem }
+        }
+        if config.rules().is_empty() {
+            Card {
+                CardContent {
+                    Empty {
+                        EmptyHeader {
+                            EmptyTitle { "No rules yet" }
+                            EmptyDescription {
+                                "A rule picks an AWS resource type, such as AWS::EC2::Volume, and the property "
+                                "values that count as waste. Start blank or from a template."
+                            }
+                        }
+                        EmptyContent {
+                            Button { onclick: move |_| state.go(Page::RuleCreate(None)), "Create rule" }
+                        }
+                    }
+                }
+            }
+        } else {
+            Card {
+                CardContent { class: "pt-6",
+                    TableWrapper { class: "max-h-none",
+                        Table {
+                            TableHeader {
+                                TableRow {
+                                    TableHead { class: "w-10", span { class: "sr-only", "Select" } }
+                                    TableHead { class: "w-14", "On" }
+                                    TableHead { "Name" }
+                                    TableHead { "Resource type" }
+                                    TableHead { "Regions" }
+                                    TableHead { class: "text-right", "Last findings" }
+                                }
+                            }
+                            TableBody {
+                                for rule in config.rules().iter().cloned() {
+                                    {
+                                        let id = rule.id().clone();
+                                        let is_selected = current.as_ref() == Some(&id);
+                                        let (pick_id, check_id, open_id) = (id.clone(), id.clone(), id.clone());
+                                        let toggle_cfg = config.clone();
+                                        let toggle_rule = rule.clone();
+                                        let found = counts.as_ref().and_then(|c| c.get(&id).copied());
+                                        rsx! {
+                                            TableRow {
+                                                key: "{id}",
+                                                class: "cursor-pointer",
+                                                data_state: if is_selected { "selected" } else { "" },
+                                                onclick: move |_| selected.set(Some(pick_id.clone())),
+                                                TableCell { class: "py-2",
+                                                    Checkbox {
+                                                        checked: is_selected,
+                                                        aria_label: "Select {rule.name()}",
+                                                        on_change: move |on: bool| selected.set(on.then(|| check_id.clone())),
+                                                    }
+                                                }
+                                                TableCell { class: "py-2",
+                                                    div { onclick: move |e| e.stop_propagation(),
+                                                        Switch {
+                                                            checked: rule.is_enabled(),
+                                                            aria_label: "Run {rule.name()}",
+                                                            on_change: move |on: bool| {
+                                                                let next = toggle_cfg
+                                                                    .with_rule(Some(toggle_rule.id()), toggle_rule.with_enabled(on))
+                                                                    .map_err(|e| e.to_string());
+                                                                let word = if on { "on" } else { "off" };
+                                                                apply(&state, next, &format!("{} is {word}.", toggle_rule.name()));
+                                                            },
+                                                        }
+                                                    }
+                                                }
+                                                TableCell { class: "max-w-[320px] py-2",
+                                                    div { onclick: move |e| e.stop_propagation(),
+                                                        TextLink { onclick: move |_| state.go(Page::Rule(open_id.clone())), "{rule.name()}" }
+                                                    }
+                                                    p { class: "truncate font-mono text-xs text-muted-foreground", title: "{summary(&rule)}", "{summary(&rule)}" }
+                                                }
+                                                TableCell { class: "py-2 font-mono text-xs", "{rule.resource_type()}" }
+                                                TableCell { class: "max-w-[200px] truncate py-2 text-xs text-muted-foreground", "{regions_text(&rule)}" }
+                                                TableCell { class: "py-2 text-right tabular-nums",
+                                                    match found {
+                                                        Some(0) => rsx! { span { class: "text-success", "0" } },
+                                                        Some(n) => rsx! { Badge { variant: BadgeVariant::Warning, "{n}" } },
+                                                        None => rsx! { span { class: "text-muted-foreground", title: "Open Audit to run the rules", "—" } },
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    p { class: "pt-3 text-xs text-muted-foreground",
+                        "Select a rule to edit, duplicate, delete, or move it. Last findings are from the latest audit run."
+                    }
+                }
+            }
+        }
+        DeleteDialog {
+            open: confirm_delete(),
+            name: picked_rule.as_ref().map(|r| r.name().to_owned()).unwrap_or_default(),
+            on_close: move |()| confirm_delete.set(false),
+            on_delete: move |()| {
+                confirm_delete.set(false);
+                if let Some(id) = &del_id {
+                    let name = del_cfg.get(id).map(|r| r.name().to_owned()).unwrap_or_default();
+                    if apply(&state, Ok(del_cfg.without(id)), &format!("Deleted {name}.")) {
+                        selected.set(None);
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// "Delete rule?" with Cancel and Delete.
+#[component]
+fn DeleteDialog(open: bool, name: String, on_close: EventHandler<()>, on_delete: EventHandler<()>) -> Element {
+    rsx! {
+        AlertDialog {
+            AlertDialogContent { class: "max-w-md", open, on_close: move |()| on_close.call(()),
+                AlertDialogHeader {
+                    AlertDialogTitle { "Delete rule?" }
+                    AlertDialogDescription { "{name} will be deleted for good. The audit stops checking it." }
+                }
+                AlertDialogFooter { class: "mt-6",
+                    AlertDialogClose { onclick: move |_| on_close.call(()), "Cancel" }
+                    AlertDialogAction {
+                        class: "bg-destructive text-white hover:bg-destructive/90",
+                        onclick: move |_| on_delete.call(()),
+                        "Delete"
+                    }
                 }
             }
         }
@@ -332,9 +460,8 @@ pub(crate) fn RulesView(picked: Vec<ProfileName>) -> Element {
 #[component]
 fn BadFile(problem: String) -> Element {
     let mut state = use_context::<AppState>();
-    let mut result = use_signal(|| None::<String>);
     rsx! {
-        Alert { variant: AlertVariant::Destructive,
+        Alert { variant: AlertVariant::Destructive, class: "mb-4",
             AlertTitle { "Your saved rules could not be read" }
             AlertDescription { class: "flex flex-col gap-2",
                 p { class: "selectable break-words", "{problem}" }
@@ -343,139 +470,306 @@ fn BadFile(problem: String) -> Element {
                     Button {
                         variant: ButtonVariant::Outline,
                         size: ButtonSize::Sm,
-                        onclick: move |_| match rules_store::set_aside() {
+                        onclick: move |_| match store::set_aside(store::RULES) {
                             Ok(path) => {
                                 state.config_problem.set(None);
                                 state.audit_config.set(AuditConfig::default());
-                                result.set(Some(format!("Moved to {}", path.display())));
+                                state.success(format!("Moved the old file to {}.", path.display()));
                             }
-                            Err(e) => result.set(Some(rules_store::describe(&e))),
+                            Err(e) => state.error(store::describe(&e)),
                         },
                         "Keep the file as a backup and start fresh"
                     }
                 }
-                if let Some(text) = result() {
-                    p { class: "text-xs selectable", "{text}" }
-                }
             }
         }
     }
 }
 
+/// Create a rule: blank, from a template, or as a copy of `from`.
 #[component]
-fn RuleRow(
-    rule: AuditRule,
-    first: bool,
-    last: bool,
-    on_edit: EventHandler<AuditRule>,
-    on_copy: EventHandler<AuditRule>,
-    on_change: EventHandler<(AuditConfig, String)>,
-) -> Element {
+pub(crate) fn RuleCreatePage(from: Option<RuleId>) -> Element {
     let state = use_context::<AppState>();
-    let id = rule.id().clone();
-    let config = state.audit_config.read().clone();
-    let (toggle_rule, edit_rule, copy_rule) = (rule.clone(), rule.clone(), rule.clone());
-    let (toggle_cfg, up_cfg, down_cfg, del_cfg) = (config.clone(), config.clone(), config.clone(), config);
-    let (up_id, down_id, del_id) = (id.clone(), id.clone(), id.clone());
-    let mut confirm_delete = use_signal(|| false);
+    let mut template = use_signal(|| BLANK.to_owned());
+    let copy_of = from.as_ref().and_then(|id| state.audit_config.read().get(id).cloned());
+    let templates = example_rules();
+    let chosen = template();
+    let start = match &copy_of {
+        Some(rule) => {
+            let mut copy = Editing::from_draft(None, &rule.to_draft());
+            copy.name = format!("{} (copy)", copy.name);
+            copy
+        }
+        None => templates.iter().find(|d| d.id == chosen).map_or_else(Editing::new_rule, |d| Editing::from_draft(None, d)),
+    };
+    let mut options = vec![(BLANK.to_owned(), "Blank rule".to_owned())];
+    options.extend(templates.iter().map(|d| (d.id.clone(), format!("{} ({})", d.name, d.resource_type))));
+    let description = copy_of.as_ref().map_or_else(
+        || "Pick a resource type and the property values that count as waste.".to_owned(),
+        |r| format!("A copy of {}. Change what you need and create it.", r.name()),
+    );
 
     rsx! {
-        div { class: "flex items-start gap-3 rounded-lg px-2 py-2.5 hover:bg-accent",
-            Switch {
-                class: "mt-0.5",
-                checked: rule.is_enabled(),
-                aria_label: "Run {rule.name()}",
-                on_change: move |on: bool| {
-                    if let Ok(next) = toggle_cfg.with_rule(Some(toggle_rule.id()), toggle_rule.with_enabled(on)) {
-                        let word = if on { "on" } else { "off" };
-                        on_change.call((next, format!("{} is {word}.", toggle_rule.name())));
+        Crumbs { trail: vec![("Audit rules".to_owned(), Page::Rules)], current: "Create rule" }
+        PageHeader { title: "Create rule", description }
+        div { class: "flex flex-col gap-4",
+            if copy_of.is_none() {
+                Container {
+                    title: "Start from a template",
+                    description: "Templates are examples to change, not checks Hawkins runs on its own.",
+                    Choice {
+                        value: chosen.clone(),
+                        options,
+                        class: "w-full max-w-xl",
+                        // A new template replaces the form.
+                        on_pick: move |key: String| template.set(key),
                     }
+                }
+            }
+            RuleForm {
+                key: "{chosen}",
+                start,
+                create: true,
+                on_cancel: move |()| state.go(Page::Rules),
+                on_saved: move |(id, name): (RuleId, String)| {
+                    state.go_now(Page::Rule(id));
+                    state.success(format!("Created {name}."));
                 },
             }
-            div { class: "flex min-w-0 flex-1 flex-col gap-1",
-                div { class: "flex flex-wrap items-center gap-2",
-                    span { class: if rule.is_enabled() { "font-medium" } else { "font-medium text-muted-foreground" }, "{rule.name()}" }
-                    Badge { variant: BadgeVariant::Outline, class: "font-mono", "{rule.resource_type()}" }
-                    Badge { variant: BadgeVariant::Muted, "{regions_text(&rule)}" }
-                    if rule.full_details() {
-                        Badge { variant: BadgeVariant::Muted, "full read" }
+        }
+    }
+}
+
+/// Edit a saved rule.
+#[component]
+pub(crate) fn RuleEditPage(id: RuleId) -> Element {
+    let state = use_context::<AppState>();
+    let rule = state.audit_config.read().get(&id).cloned();
+    let Some(rule) = rule else { return rsx! { Missing {} } };
+    let back = id.clone();
+    rsx! {
+        Crumbs {
+            trail: vec![("Audit rules".to_owned(), Page::Rules), (rule.name().to_owned(), Page::Rule(id.clone()))],
+            current: "Edit",
+        }
+        PageHeader { title: "Edit {rule.name()}" }
+        RuleForm {
+            start: Editing::from_draft(Some(id.clone()), &rule.to_draft()),
+            create: false,
+            on_cancel: move |()| state.go(Page::Rule(back.clone())),
+            on_saved: move |(id, name): (RuleId, String)| {
+                state.go_now(Page::Rule(id));
+                state.success(format!("Saved {name}."));
+            },
+        }
+    }
+}
+
+/// A rule ID that is not saved (for example, deleted in another window).
+#[component]
+fn Missing() -> Element {
+    let state = use_context::<AppState>();
+    rsx! {
+        Crumbs { trail: vec![("Audit rules".to_owned(), Page::Rules)], current: "Not found" }
+        Card {
+            CardContent {
+                Empty {
+                    EmptyHeader {
+                        EmptyTitle { "Rule not found" }
+                        EmptyDescription { "It may have been deleted." }
                     }
-                }
-                p { class: "truncate font-mono text-xs text-muted-foreground", title: "{summary(&rule)}", "{summary(&rule)}" }
-                if !rule.note().is_empty() {
-                    p { class: "text-xs text-muted-foreground", "{rule.note()}" }
-                }
-            }
-            div { class: "flex shrink-0 items-center gap-1",
-                Button {
-                    variant: ButtonVariant::Ghost,
-                    size: ButtonSize::IconSm,
-                    disabled: first,
-                    title: "Move up",
-                    onclick: move |_| on_change.call((up_cfg.moved(&up_id, true), "Moved.".to_owned())),
-                    "↑"
-                }
-                Button {
-                    variant: ButtonVariant::Ghost,
-                    size: ButtonSize::IconSm,
-                    disabled: last,
-                    title: "Move down",
-                    onclick: move |_| on_change.call((down_cfg.moved(&down_id, false), "Moved.".to_owned())),
-                    "↓"
-                }
-                Button { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, onclick: move |_| on_edit.call(edit_rule.clone()), "Edit" }
-                Button { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, onclick: move |_| on_copy.call(copy_rule.clone()), "Copy" }
-                if confirm_delete() {
-                    Button {
-                        variant: ButtonVariant::Destructive,
-                        size: ButtonSize::Sm,
-                        onclick: move |_| on_change.call((del_cfg.without(&del_id), "Rule deleted.".to_owned())),
-                        "Delete for good"
+                    EmptyContent {
+                        Button { variant: ButtonVariant::Outline, onclick: move |_| state.go(Page::Rules), "Back to Audit rules" }
                     }
-                    Button { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, onclick: move |_| confirm_delete.set(false), "Keep" }
-                } else {
-                    Button { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, class: "text-destructive", onclick: move |_| confirm_delete.set(true), "Delete" }
                 }
             }
         }
     }
 }
 
-async fn load_types(profile: Option<ProfileName>) -> Result<Vec<ResourceType>, Problem> {
-    let Some(profile) = profile else { return Ok(Vec::new()) };
-    let session = Session::connect(profile).await?;
-    Ok(fetch_resource_types(&session).await?)
-}
-
-async fn load_schema(profile: Option<ProfileName>, wanted: Option<String>) -> Option<Result<ResourceSchema, Problem>> {
-    let wanted = wanted?;
-    let Some(profile) = profile else {
-        return Some(Err(Problem::input("Pick a profile on the left to read resource types from AWS.")));
-    };
-    let resource_type = match ResourceType::new(wanted.trim()) {
-        Ok(t) => t,
-        Err(e) => return Some(Err(Problem::input(e.to_string()))),
-    };
-    let result = async {
-        let session = Session::connect(profile).await?;
-        Ok(fetch_resource_schema(&session, &resource_type).await?)
-    };
-    Some(result.await)
-}
-
+/// One rule: what it checks, and what it found in the latest audit.
 #[component]
-fn RuleEditor(
-    start: Editing,
-    profile: Option<ProfileName>,
-    on_cancel: EventHandler<()>,
-    on_saved: EventHandler<String>,
-) -> Element {
-    let state = use_context::<AppState>();
+pub(crate) fn RulePage(id: RuleId) -> Element {
+    let mut state = use_context::<AppState>();
+    let feeds = use_context::<Feeds>();
+    let mut confirm_delete = use_signal(|| false);
+    let config = state.audit_config.read().clone();
+    let Some(rule) = config.get(&id).cloned() else { return rsx! { Missing {} } };
+    let (batch, busy) = snapshot(&feeds.audit);
+    let findings: Vec<(ProfileName, hawkins_core::Finding)> = batch
+        .as_ref()
+        .map(|b| {
+            b.loaded().flat_map(|(p, l)| l.value.of_rule(&id).map(move |f| (p.clone(), f.clone()))).collect()
+        })
+        .unwrap_or_default();
+    let several = state.selected.read().len() > 1;
+    let (edit_id, copy_id, filter_id) = (id.clone(), id.clone(), id.clone());
+    let (toggle_cfg, toggle_rule, del_cfg, del_id) = (config.clone(), rule.clone(), config, id.clone());
+    let name = rule.name().to_owned();
+    let filter_name = name.clone();
+    let count = findings.len();
+
+    rsx! {
+        Crumbs { trail: vec![("Audit rules".to_owned(), Page::Rules)], current: "{name}" }
+        PageHeader {
+            title: "{name}",
+            description: if rule.note().is_empty() { None } else { Some(rule.note().to_owned()) },
+            actions: rsx! {
+                label { class: "mr-2 flex items-center gap-2 text-sm",
+                    Switch {
+                        checked: rule.is_enabled(),
+                        aria_label: "Rule is on",
+                        on_change: move |on: bool| {
+                            let next = toggle_cfg.with_rule(Some(toggle_rule.id()), toggle_rule.with_enabled(on)).map_err(|e| e.to_string());
+                            let word = if on { "on" } else { "off" };
+                            apply(&state, next, &format!("{} is {word}.", toggle_rule.name()));
+                        },
+                    }
+                    if rule.is_enabled() { "On" } else { "Off" }
+                }
+                Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| confirm_delete.set(true), "Delete" }
+                Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| state.go(Page::RuleCreate(Some(copy_id.clone()))), "Duplicate" }
+                Button { size: ButtonSize::Sm, onclick: move |_| state.go(Page::RuleEdit(edit_id.clone())), "Edit" }
+            },
+        }
+        div { class: "flex flex-col gap-4",
+            Container { title: "What it checks",
+                dl { class: "grid grid-cols-1 gap-x-8 gap-y-4 text-sm md:grid-cols-2",
+                    Detail { label: "Resource type", span { class: "font-mono", "{rule.resource_type()}" } }
+                    Detail { label: "Regions", "{regions_text(&rule)}" }
+                    Detail { label: "Conditions",
+                        if rule.conditions().is_empty() {
+                            "None: every resource of this type is a finding."
+                        } else {
+                            div { class: "flex flex-col gap-1",
+                                span { class: "text-muted-foreground",
+                                    if rule.match_mode() == MatchMode::Any { "Any of these passes:" } else { "All of these pass:" }
+                                }
+                                for (i, c) in rule.conditions().iter().enumerate() {
+                                    code { key: "{i}", class: "w-fit rounded bg-muted px-1.5 py-0.5 font-mono text-xs",
+                                        "{c.path()} {c.op()} {c.value_text()}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Detail { label: "Shown with each finding",
+                        if rule.shown().is_empty() {
+                            "Nothing extra"
+                        } else {
+                            span { class: "font-mono text-xs", {rule.shown().iter().map(|p| p.as_str().to_owned()).collect::<Vec<_>>().join(", ")} }
+                        }
+                    }
+                    Detail { label: "Reads each resource in full", if rule.full_details() { "Yes" } else { "No" } }
+                    if let Some(filter) = rule.list_filter() {
+                        Detail { label: "List filter", code { class: "font-mono text-xs", "{filter}" } }
+                    }
+                }
+            }
+            Container {
+                title: "Latest findings",
+                description: if rule.is_enabled() && busy && batch.is_none() {
+                    "Running the audit…".to_owned()
+                } else if rule.is_enabled() {
+                    format!("{count} resources matched in the latest audit.")
+                } else {
+                    "This rule is off, so the audit does not run it.".to_owned()
+                },
+                actions: rsx! {
+                    Button {
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Sm,
+                        onclick: move |_| {
+                            state.audit_filters.set(vec![AuditFilter::rule(filter_id.as_str(), &filter_name)]);
+                            state.go(Page::Audit);
+                        },
+                        "Open in Audit"
+                    }
+                },
+                if rule.is_enabled() {
+                    if batch.is_none() {
+                        Loading { text: "Running the audit…" }
+                    } else if findings.is_empty() {
+                        p { class: "text-sm text-success", "Nothing matched." }
+                    } else {
+                        TableWrapper { class: "max-h-none",
+                            Table {
+                                TableHeader {
+                                    TableRow {
+                                        if several { TableHead { "Profile" } }
+                                        TableHead { "Region" }
+                                        TableHead { "Resource" }
+                                        TableHead { "Details" }
+                                    }
+                                }
+                                TableBody {
+                                    for (i, (profile, finding)) in findings.iter().take(RULE_PAGE_FINDINGS).enumerate() {
+                                        TableRow { key: "{i}",
+                                            if several { TableCell { class: "py-2 text-muted-foreground", "{profile}" } }
+                                            TableCell { class: "py-2 font-mono text-xs", "{finding.region()}" }
+                                            TableCell { class: "max-w-[280px] truncate py-2 font-mono text-xs", span { title: "{finding.resource_id()}", "{finding.resource_id()}" } }
+                                            TableCell { class: "max-w-[320px] truncate py-2 text-muted-foreground", "{finding.detail()}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if count > RULE_PAGE_FINDINGS {
+                            p { class: "text-xs text-muted-foreground", "Showing {RULE_PAGE_FINDINGS} of {count}. Open in Audit for all of them." }
+                        }
+                    }
+                }
+            }
+        }
+        DeleteDialog {
+            open: confirm_delete(),
+            name: name.clone(),
+            on_close: move |()| confirm_delete.set(false),
+            on_delete: move |()| {
+                confirm_delete.set(false);
+                let next = del_cfg.without(&del_id);
+                match commit(state, next) {
+                    Ok(()) => {
+                        state.go_now(Page::Rules);
+                        state.success(format!("Deleted {name}."));
+                    }
+                    Err(e) => state.error(format!("Not deleted: {e}")),
+                }
+            },
+        }
+    }
+}
+
+/// A label over a value, in a details grid.
+#[component]
+fn Detail(label: String, children: Element) -> Element {
+    rsx! {
+        div { class: "flex flex-col gap-1",
+            dt { class: "text-xs text-muted-foreground", "{label}" }
+            dd { {children} }
+        }
+    }
+}
+
+/// The rule form for Create and Edit. Marks the page as changed while it differs from
+/// `start`, so leaving asks first.
+#[component]
+fn RuleForm(start: Editing, create: bool, on_cancel: EventHandler<()>, on_saved: EventHandler<(RuleId, String)>) -> Element {
+    let mut state = use_context::<AppState>();
+    let profile = state.selected.read().first().cloned();
     let mut form = use_signal(|| start.clone());
     let mut error = use_signal(|| None::<String>);
     // The type whose properties are shown. Set by the button, not on every key press.
     let mut schema_for = use_signal(|| None::<String>);
     let mut sample = use_signal(String::new);
+
+    let baseline = start.clone();
+    use_effect(move || {
+        let changed = *form.read() != baseline;
+        if *state.dirty.peek() != changed {
+            state.dirty.set(changed);
+        }
+    });
 
     let types_profile = profile.clone();
     let types = use_resource(use_reactive!(|(types_profile)| load_types(types_profile)));
@@ -488,11 +782,11 @@ fn RuleEditor(
         let config = state.audit_config.read().clone();
         let current = form.read().clone();
         let result = current.to_rule(&config).and_then(|rule| {
-            let name = rule.name().to_owned();
-            config.with_rule(current.original.as_ref(), rule).map_err(|e| e.to_string()).map(|c| (c, name))
+            let (id, name) = (rule.id().clone(), rule.name().to_owned());
+            config.with_rule(current.original.as_ref(), rule).map_err(|e| e.to_string()).map(|c| (c, id, name))
         });
-        match result.and_then(|(c, name)| commit(state, c).map(|()| name)) {
-            Ok(name) => on_saved.call(name),
+        match result.and_then(|(c, id, name)| commit(state, c).map(|()| (id, name))) {
+            Ok(done) => on_saved.call(done),
             Err(e) => error.set(Some(e)),
         }
     };
@@ -505,22 +799,17 @@ fn RuleEditor(
         None if profile.is_some() => "Loading the AWS resource type list…".to_owned(),
         Some(Ok(list)) if !list.is_empty() => format!("{} types available. Start typing to see them.", list.len()),
         Some(Err(p)) => format!("Could not load the type list ({}). You can still type any type name.", p.message),
-        _ => "Pick a profile on the left to get type suggestions, or type any type name.".to_owned(),
+        _ => "Pick a profile at the top to get type suggestions, or type any type name.".to_owned(),
     };
     let current = form();
-    let title = if current.original.is_some() { "Edit rule" } else { "New rule" };
     let property_names: Vec<String> = match &*schema.read() {
         Some(Some(Ok(s))) => s.properties().iter().map(|p| p.name().to_owned()).collect(),
         _ => Vec::new(),
     };
 
     rsx! {
-        Card {
-            CardHeader {
-                CardTitle { class: "text-base", "{title}" }
-                CardDescription { "Every resource of the type, in the chosen regions, that passes the conditions is a finding." }
-            }
-            CardContent { class: "flex flex-col gap-5",
+        div { class: "flex flex-col gap-4",
+            Container { title: "Rule", description: "Every resource of the type, in the chosen regions, that passes the conditions is a finding.",
                 div { class: "grid grid-cols-1 gap-4 md:grid-cols-2",
                     Field { label: "Name",
                         Input { value: "{current.name}", oninput: move |e: FormEvent| form.write().name = e.value() }
@@ -541,43 +830,32 @@ fn RuleEditor(
                             }
                         }
                     }
-                    Field { label: "Regions", hint: "Comma separated, such as us-east-1, eu-west-1. Empty means every enabled region.",
-                        Input {
-                            class: "font-mono",
-                            list: "region-hints",
-                            placeholder: "every enabled region",
-                            value: "{current.regions}",
-                            oninput: move |e: FormEvent| form.write().regions = e.value(),
-                        }
-                    }
-                    Field { label: "Match",
-                        Select {
-                            class: "w-full",
-                            default_value: if current.match_mode == MatchMode::Any { MATCH_ANY } else { MATCH_ALL },
-                            on_change: move |v: Option<String>| {
-                                form.write().match_mode = if v.as_deref() == Some(MATCH_ANY) { MatchMode::Any } else { MatchMode::All };
-                            },
-                            SelectTrigger { class: "w-full", SelectValue {} }
-                            SelectContent { class: "w-full",
-                                SelectGroup {
-                                    SelectOption { value: MATCH_ALL, "{MATCH_ALL}" }
-                                    SelectOption { value: MATCH_ANY, "{MATCH_ANY}" }
-                                }
-                            }
-                        }
-                    }
                 }
-
                 SchemaPanel {
                     schema: schema.read().clone().flatten(),
                     loading: asked && schema.read().is_none(),
                     on_pick: move |name: String| form.write().add_row(&name),
                 }
-
                 div { class: "flex flex-col gap-2",
-                    div { class: "flex items-center justify-between",
+                    div { class: "flex flex-wrap items-center justify-between gap-2",
                         Label { "Conditions" }
-                        Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| form.write().add_row(""), "Add condition" }
+                        div { class: "flex items-center gap-2",
+                            Select {
+                                class: "w-52",
+                                default_value: if current.match_mode == MatchMode::Any { MATCH_ANY } else { MATCH_ALL },
+                                on_change: move |v: Option<String>| {
+                                    form.write().match_mode = if v.as_deref() == Some(MATCH_ANY) { MatchMode::Any } else { MatchMode::All };
+                                },
+                                SelectTrigger { class: "w-full", SelectValue {} }
+                                SelectContent { class: "w-full",
+                                    SelectGroup {
+                                        SelectOption { value: MATCH_ALL, "{MATCH_ALL}" }
+                                        SelectOption { value: MATCH_ANY, "{MATCH_ANY}" }
+                                    }
+                                }
+                            }
+                            Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| form.write().add_row(""), "Add condition" }
+                        }
                     }
                     if current.rows.is_empty() {
                         p { class: "text-xs text-muted-foreground", "No conditions: every resource of this type is a finding." }
@@ -599,70 +877,95 @@ fn RuleEditor(
                         "\"Does not …\" and \"is missing\" checks also pass when the property is absent."
                     }
                 }
-
-                div { class: "grid grid-cols-1 gap-4 md:grid-cols-2",
-                    Field { label: "Show with each finding", hint: "Property paths, comma separated.",
-                        Input {
-                            class: "font-mono",
-                            list: "property-names",
-                            placeholder: "Size, Tags[Key=Name].Value",
-                            value: "{current.show}",
-                            oninput: move |e: FormEvent| form.write().show = e.value(),
-                        }
-                    }
-                    Field { label: "Note", hint: "Why this is waste, or what to do about it.",
-                        Input { value: "{current.note}", oninput: move |e: FormEvent| form.write().note = e.value() }
-                    }
-                    div { class: "flex items-start gap-3",
-                        Switch {
-                            checked: current.full_details,
-                            aria_label: "Read each resource in full",
-                            on_change: move |on: bool| form.write().full_details = on,
-                        }
-                        div {
-                            Label { "Read each resource in full" }
-                            p { class: "text-xs text-muted-foreground",
-                                "Many types list only a few properties. This reads every property, one extra call per resource. "
-                                "Turn it off only if your conditions use properties the list already has."
+            }
+            Card {
+                CardContent { class: "pt-6",
+                    Collapsible {
+                        CollapsibleTrigger { class: "text-sm font-medium hover:underline", "Additional settings" }
+                        CollapsibleContent {
+                            div { class: "grid grid-cols-1 gap-4 pt-4 md:grid-cols-2",
+                                Field { label: "Regions", hint: "Comma separated, such as us-east-1, eu-west-1. Empty means every enabled region.",
+                                    Input {
+                                        class: "font-mono",
+                                        list: "region-hints",
+                                        placeholder: "every enabled region",
+                                        value: "{current.regions}",
+                                        oninput: move |e: FormEvent| form.write().regions = e.value(),
+                                    }
+                                }
+                                Field { label: "Show with each finding", hint: "Property paths, comma separated.",
+                                    Input {
+                                        class: "font-mono",
+                                        list: "property-names",
+                                        placeholder: "Size, Tags[Key=Name].Value",
+                                        value: "{current.show}",
+                                        oninput: move |e: FormEvent| form.write().show = e.value(),
+                                    }
+                                }
+                                Field { label: "Note", hint: "Why this is waste, or what to do about it.",
+                                    Input { value: "{current.note}", oninput: move |e: FormEvent| form.write().note = e.value() }
+                                }
+                                div { class: "flex items-start gap-3",
+                                    Switch {
+                                        checked: current.enabled,
+                                        aria_label: "Rule is on",
+                                        on_change: move |on: bool| form.write().enabled = on,
+                                    }
+                                    div {
+                                        Label { "Rule is on" }
+                                        p { class: "text-xs text-muted-foreground", "Off rules are kept but do not run." }
+                                    }
+                                }
+                                div { class: "flex items-start gap-3",
+                                    Switch {
+                                        checked: current.full_details,
+                                        aria_label: "Read each resource in full",
+                                        on_change: move |on: bool| form.write().full_details = on,
+                                    }
+                                    div {
+                                        Label { "Read each resource in full" }
+                                        p { class: "text-xs text-muted-foreground",
+                                            "Many types list only a few properties. This reads every property, one extra call per resource. "
+                                            "Turn it off only if your conditions use properties the list already has."
+                                        }
+                                    }
+                                }
+                                Field {
+                                    label: "List filter",
+                                    hint: "JSON object for types that need a parent to be listed, such as {{\"ClusterName\": \"prod\"}} for AWS::EKS::Nodegroup. Usually empty.",
+                                    Textarea {
+                                        class: "font-mono",
+                                        rows: 2,
+                                        value: "{current.list_filter}",
+                                        oninput: move |e: FormEvent| form.write().list_filter = e.value(),
+                                    }
+                                }
                             }
                         }
                     }
-                    div { class: "flex items-start gap-3",
-                        Switch {
-                            checked: current.enabled,
-                            aria_label: "Rule is on",
-                            on_change: move |on: bool| form.write().enabled = on,
-                        }
-                        div {
-                            Label { "Rule is on" }
-                            p { class: "text-xs text-muted-foreground", "Off rules are kept but do not run." }
-                        }
-                    }
                 }
-                Field {
-                    label: "List filter (advanced)",
-                    hint: "JSON object for types that need a parent to be listed, such as {{\"ClusterName\": \"prod\"}} for AWS::EKS::Nodegroup. Usually empty.",
-                    Textarea {
-                        class: "font-mono",
-                        rows: 2,
-                        value: "{current.list_filter}",
-                        oninput: move |e: FormEvent| form.write().list_filter = e.value(),
-                    }
-                }
-
-                Separator {}
-                TryIt { form: current.clone(), sample: sample(), on_sample: move |text: String| sample.set(text) }
-
-                if let Some(e) = error() {
-                    Alert { variant: AlertVariant::Destructive,
-                        AlertTitle { "The rule was not saved" }
-                        AlertDescription { p { class: "selectable", "{e}" } }
+            }
+            Card {
+                CardContent { class: "pt-6",
+                    Collapsible {
+                        CollapsibleTrigger { class: "text-sm font-medium hover:underline", "Test on a sample resource" }
+                        CollapsibleContent {
+                            div { class: "pt-4",
+                                TryIt { form: current.clone(), sample: sample(), on_sample: move |text: String| sample.set(text) }
+                            }
+                        }
                     }
                 }
             }
-            CardFooter { class: "justify-end gap-2",
+            if let Some(e) = error() {
+                Alert { variant: AlertVariant::Destructive,
+                    AlertTitle { "The rule was not saved" }
+                    AlertDescription { p { class: "selectable", "{e}" } }
+                }
+            }
+            div { class: "flex justify-end gap-2",
                 Button { variant: ButtonVariant::Ghost, onclick: move |_| on_cancel.call(()), "Cancel" }
-                Button { onclick: save, "Save rule" }
+                Button { onclick: save, if create { "Create rule" } else { "Save changes" } }
             }
         }
         datalist { id: "resource-types",
@@ -681,6 +984,28 @@ fn RuleEditor(
             }
         }
     }
+}
+
+async fn load_types(profile: Option<ProfileName>) -> Result<Vec<ResourceType>, Problem> {
+    let Some(profile) = profile else { return Ok(Vec::new()) };
+    let session = Session::connect(profile).await?;
+    Ok(fetch_resource_types(&session).await?)
+}
+
+async fn load_schema(profile: Option<ProfileName>, wanted: Option<String>) -> Option<Result<ResourceSchema, Problem>> {
+    let wanted = wanted?;
+    let Some(profile) = profile else {
+        return Some(Err(Problem::input("Pick a profile at the top to read resource types from AWS.")));
+    };
+    let resource_type = match ResourceType::new(wanted.trim()) {
+        Ok(t) => t,
+        Err(e) => return Some(Err(Problem::input(e.to_string()))),
+    };
+    let result = async {
+        let session = Session::connect(profile).await?;
+        Ok(fetch_resource_schema(&session, &resource_type).await?)
+    };
+    Some(result.await)
 }
 
 /// A label, a control, and an optional hint below it.

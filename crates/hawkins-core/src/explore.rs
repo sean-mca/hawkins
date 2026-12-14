@@ -18,7 +18,7 @@ const MAX_VALUE_LEN: usize = 1024;
 /// Most values in one filter.
 const MAX_FILTER_VALUES: usize = 100;
 /// Most filters in one query.
-const MAX_FILTERS: usize = 20;
+pub const MAX_FILTERS: usize = 20;
 /// Label for a group whose key AWS left empty (for example, resources without the tag).
 pub const EMPTY_GROUP: &str = "(none)";
 
@@ -365,6 +365,12 @@ impl Step {
             Self::Monthly => "Monthly",
         }
     }
+
+    /// The step with this [`Self::api_name`].
+    #[must_use]
+    pub fn from_api_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.api_name() == name)
+    }
 }
 
 /// An inclusive range of UTC days, ending no later than today.
@@ -697,6 +703,28 @@ impl ExploreResult {
         self.total
     }
 
+    /// Adds several results together, such as the same query run on several accounts.
+    /// Groups with the same key are summed; periods are the union of all periods.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExploreError::Money`] if a sum overflows.
+    pub fn combined<'a>(results: impl IntoIterator<Item = &'a Self>) -> Result<Self, ExploreError> {
+        let mut periods = BTreeSet::new();
+        let mut costs: BTreeMap<String, BTreeMap<Date, Usd>> = BTreeMap::new();
+        for result in results {
+            periods.extend(result.periods.iter().copied());
+            for group in &result.groups {
+                let cells = costs.entry(group.key.clone()).or_default();
+                for (date, amount) in result.periods.iter().zip(&group.amounts) {
+                    let cell = cells.entry(*date).or_insert(Usd::ZERO);
+                    *cell = cell.checked_add(*amount)?;
+                }
+            }
+        }
+        Self::new(&periods, &costs)
+    }
+
     /// Highest period total, or zero.
     #[must_use]
     pub fn peak(&self) -> Usd {
@@ -715,6 +743,23 @@ mod tests {
 
     fn usd(dollars: i64) -> Usd {
         Usd::from_micros(dollars * 1_000_000)
+    }
+
+    #[test]
+    fn combined_results_sum_matching_groups() {
+        let periods = BTreeSet::from([day(1), day(2)]);
+        let one = BTreeMap::from([("EC2".to_owned(), BTreeMap::from([(day(1), usd(3))]))]);
+        let two = BTreeMap::from([
+            ("EC2".to_owned(), BTreeMap::from([(day(1), usd(2)), (day(2), usd(1))])),
+            ("S3".to_owned(), BTreeMap::from([(day(2), usd(4))])),
+        ]);
+        let (Ok(a), Ok(b)) = (ExploreResult::new(&periods, &one), ExploreResult::new(&periods, &two)) else {
+            panic!("results build")
+        };
+        let Ok(sum) = ExploreResult::combined([&a, &b]) else { panic!("combines") };
+        assert_eq!(sum.total(), usd(10));
+        let Some(ec2) = sum.groups().first() else { panic!("has groups") };
+        assert_eq!((ec2.key(), ec2.amounts()), ("EC2", [usd(5), usd(1)].as_slice()));
     }
 
     #[test]
