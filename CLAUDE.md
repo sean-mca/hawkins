@@ -42,6 +42,7 @@ The three clippy lints are `forbid`, not `deny`, so neither `#[allow(...)]` nor 
 - CSV export: `hawkins_core::export` builds the text (formula cells get a leading `'`); the app saves to `~/Downloads`, never overwriting. Each card has Export CSV; with 2+ profiles the page header has Export all (`combine_csv`, cards publish via `shared::use_publish_csv`). Cost CSV holds service and budget rows (`row_type`).
 - Charts: `crates/hawkins-app/src/chart.rs`, SVG drawn in Rust (user chose this over rust-ui's ApexCharts, which is not MIT). shadcn `--chart-*` colors only.
 - Bundle: `dx bundle --macos --release -p hawkins-app --package-types macos --target aarch64-apple-darwin --out-dir target/bundle` gives `target/bundle/Hawkins.app`. Settings in `crates/hawkins-app/Dioxus.toml`.
+- Release: bump `version` in `Cargo.toml`, bundle, `ditto -c -k --keepParent Hawkins.app Hawkins-VERSION-arm64.zip`, tag `vVERSION`, `gh release create` with the zip. Then update `version` and `sha256` in `Casks/hawkins.rb` in the tap repo `sean-mca/homebrew-tap` (`brew install --cask sean-mca/tap/hawkins`).
 - Do not use `#[tokio::test]` or clap derive: their expansions `allow` a forbidden lint (E0453).
 
 Gates: `cargo clippy --workspace --all-targets`, `cargo test --workspace`, `cargo doc --workspace --no-deps`, `cargo deny check`.
