@@ -9,19 +9,18 @@
 //! a type's property list, both read from the CloudFormation registry with the first picked
 //! profile.
 
-use std::collections::BTreeSet;
-
 use dioxus::prelude::*;
 use hawkins_aws::{Session, fetch_resource_schema, fetch_resource_types};
 use hawkins_core::{
-    AuditConfig, AuditRule, ConditionDraft, Date, MatchMode, Operator, ProfileName, RegionScope, ResourceSchema,
-    ResourceType, RuleDraft, RuleId, ValueKind, example_rules,
+    AuditConfig, AuditRule, ConditionDraft, MatchMode, Operator, ProfileName, RegionScope, ResourceSchema,
+    ResourceType, RuleDraft, RuleId, example_rules,
 };
 
 use crate::audit::AuditFilter;
+use crate::builder::RuleBuilder;
 use crate::feed::snapshot;
 use crate::nav::{Crumbs, Page, PageHeader};
-use crate::shared::{Choice, Container, Loading, Problem, ProblemView, TextLink};
+use crate::shared::{Choice, Container, Loading, Problem, TextLink};
 use crate::store;
 use crate::ui::alert::{Alert, AlertDescription, AlertTitle, AlertVariant};
 use crate::ui::alert_dialog::{
@@ -32,14 +31,10 @@ use crate::ui::badge::{Badge, BadgeVariant};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::card::{Card, CardContent};
 use crate::ui::checkbox::Checkbox;
-use crate::ui::collapsible::{Collapsible, CollapsibleContent, CollapsibleTrigger};
 use crate::ui::empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle};
-use crate::ui::input::Input;
 use crate::ui::label::Label;
-use crate::ui::select::{Select, SelectContent, SelectGroup, SelectOption, SelectTrigger, SelectValue};
 use crate::ui::switch::Switch;
 use crate::ui::table::{Table, TableBody, TableCell, TableHead, TableHeader, TableRow, TableWrapper};
-use crate::ui::textarea::Textarea;
 use crate::{AppState, Feeds};
 
 /// Findings listed on a rule's page. "Open in Audit" shows all of them.
@@ -47,7 +42,7 @@ const RULE_PAGE_FINDINGS: usize = 20;
 /// Template value meaning "start blank".
 const BLANK: &str = "";
 
-const REGION_HINTS: [&str; 17] = [
+pub(crate) const REGION_HINTS: [&str; 17] = [
     "us-east-1",
     "us-east-2",
     "us-west-1",
@@ -66,40 +61,46 @@ const REGION_HINTS: [&str; 17] = [
     "sa-east-1",
     "me-central-1",
 ];
-const MATCH_ALL: &str = "All conditions pass";
-const MATCH_ANY: &str = "Any condition passes";
 
 /// One condition row in the editor. `id` keeps the row's identity while others are removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Row {
-    id: u64,
-    path: String,
-    op: Operator,
-    value: String,
+pub(crate) struct Row {
+    pub(crate) id: u64,
+    pub(crate) path: String,
+    pub(crate) op: Operator,
+    pub(crate) value: String,
+}
+
+impl Row {
+    /// An empty condition, for the "Add a condition" editor.
+    pub(crate) fn blank() -> Self {
+        Self { id: 0, path: String::new(), op: Operator::Equals, value: String::new() }
+    }
 }
 
 /// The rule being edited, as plain text.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Editing {
+pub(crate) struct Editing {
     /// The saved rule this replaces, or `None` for a new rule.
-    original: Option<RuleId>,
-    name: String,
-    note: String,
-    enabled: bool,
-    resource_type: String,
-    regions: String,
-    match_mode: MatchMode,
-    rows: Vec<Row>,
-    show: String,
-    full_details: bool,
-    list_filter: String,
+    pub(crate) original: Option<RuleId>,
+    pub(crate) name: String,
+    pub(crate) note: String,
+    pub(crate) enabled: bool,
+    pub(crate) resource_type: String,
+    pub(crate) regions: String,
+    pub(crate) match_mode: MatchMode,
+    pub(crate) rows: Vec<Row>,
+    pub(crate) show: String,
+    pub(crate) full_details: bool,
+    pub(crate) list_filter: String,
     next_row: u64,
 }
 
 impl Editing {
-    fn new_rule() -> Self {
+    pub(crate) fn new_rule() -> Self {
         Self::from_draft(None, &RuleDraft {
-            name: "New rule".to_owned(),
+            // Empty: the builder offers the rule's sentence as the name.
+            name: String::new(),
             enabled: true,
             match_mode: MatchMode::All.slug().to_owned(),
             full_details: true,
@@ -136,8 +137,8 @@ impl Editing {
         }
     }
 
-    fn add_row(&mut self, path: &str) {
-        self.rows.push(Row { id: self.next_row, path: path.to_owned(), op: Operator::Exists, value: String::new() });
+    pub(crate) fn add_condition(&mut self, path: &str, op: Operator, value: &str) {
+        self.rows.push(Row { id: self.next_row, path: path.to_owned(), op, value: value.to_owned() });
         self.next_row = self.next_row.saturating_add(1);
     }
 
@@ -163,7 +164,7 @@ impl Editing {
     }
 
     /// Checks the editor's text and builds the rule. New rules get an ID from their name.
-    fn to_rule(&self, config: &AuditConfig) -> Result<AuditRule, String> {
+    pub(crate) fn to_rule(&self, config: &AuditConfig) -> Result<AuditRule, String> {
         let id = match &self.original {
             Some(id) => id.clone(),
             None => RuleId::from_name(&self.name, &config.ids()),
@@ -173,12 +174,12 @@ impl Editing {
 }
 
 /// Splits comma- or newline-separated text into trimmed, non-empty parts.
-fn split_list(text: &str) -> Vec<String> {
+pub(crate) fn split_list(text: &str) -> Vec<String> {
     text.split([',', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
 }
 
 /// Saves the new rules to disk, then makes them current. On a write error nothing changes.
-fn commit(mut state: AppState, config: AuditConfig) -> Result<(), String> {
+pub(crate) fn commit(mut state: AppState, config: AuditConfig) -> Result<(), String> {
     store::save(store::RULES, &config).map_err(|e| store::describe(&e))?;
     state.audit_config.set(config);
     state.config_problem.set(None);
@@ -190,27 +191,14 @@ fn summary(rule: &AuditRule) -> String {
     if rule.conditions().is_empty() {
         return "every resource of this type".to_owned();
     }
-    let join = match rule.match_mode() {
-        MatchMode::Any => " or ",
-        _ => " and ",
-    };
-    rule.conditions()
-        .iter()
-        .map(|c| {
-            if c.value_text().is_empty() {
-                format!("{} {}", c.path(), c.op())
-            } else {
-                format!("{} {} {}", c.path(), c.op(), c.value_text())
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(join)
+    let join = if rule.match_mode() == MatchMode::Any { " or " } else { " and " };
+    rule.conditions().iter().map(hawkins_core::Condition::phrase).collect::<Vec<_>>().join(join)
 }
 
 fn regions_text(rule: &AuditRule) -> String {
     match rule.regions() {
         RegionScope::Only(set) => set.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
-        _ => "every enabled region".to_owned(),
+        _ => "default (set on the Audit page)".to_owned(),
     }
 }
 
@@ -526,7 +514,7 @@ pub(crate) fn RuleCreatePage(from: Option<RuleId>) -> Element {
                     }
                 }
             }
-            RuleForm {
+            RuleBuilder {
                 key: "{chosen}",
                 start,
                 create: true,
@@ -553,7 +541,7 @@ pub(crate) fn RuleEditPage(id: RuleId) -> Element {
             current: "Edit",
         }
         PageHeader { title: "Edit {rule.name()}" }
-        RuleForm {
+        RuleBuilder {
             start: Editing::from_draft(Some(id.clone()), &rule.to_draft()),
             create: false,
             on_cancel: move |()| state.go(Page::Rule(back.clone())),
@@ -751,248 +739,13 @@ fn Detail(label: String, children: Element) -> Element {
     }
 }
 
-/// The rule form for Create and Edit. Marks the page as changed while it differs from
-/// `start`, so leaving asks first.
-#[component]
-fn RuleForm(start: Editing, create: bool, on_cancel: EventHandler<()>, on_saved: EventHandler<(RuleId, String)>) -> Element {
-    let mut state = use_context::<AppState>();
-    let profile = state.selected.read().first().cloned();
-    let mut form = use_signal(|| start.clone());
-    let mut error = use_signal(|| None::<String>);
-    // The type whose properties are shown. Set by the button, not on every key press.
-    let mut schema_for = use_signal(|| None::<String>);
-    let mut sample = use_signal(String::new);
-
-    let baseline = start.clone();
-    use_effect(move || {
-        let changed = *form.read() != baseline;
-        if *state.dirty.peek() != changed {
-            state.dirty.set(changed);
-        }
-    });
-
-    let types_profile = profile.clone();
-    let types = use_resource(use_reactive!(|(types_profile)| load_types(types_profile)));
-    let wanted = schema_for();
-    let asked = wanted.is_some();
-    let schema_profile = profile.clone();
-    let schema = use_resource(use_reactive!(|(schema_profile, wanted)| load_schema(schema_profile, wanted)));
-
-    let save = move |_| {
-        let config = state.audit_config.read().clone();
-        let current = form.read().clone();
-        let result = current.to_rule(&config).and_then(|rule| {
-            let (id, name) = (rule.id().clone(), rule.name().to_owned());
-            config.with_rule(current.original.as_ref(), rule).map_err(|e| e.to_string()).map(|c| (c, id, name))
-        });
-        match result.and_then(|(c, id, name)| commit(state, c).map(|()| (id, name))) {
-            Ok(done) => on_saved.call(done),
-            Err(e) => error.set(Some(e)),
-        }
-    };
-
-    let type_names: Vec<String> = match &*types.read() {
-        Some(Ok(list)) => list.iter().map(ToString::to_string).collect(),
-        _ => Vec::new(),
-    };
-    let types_note = match &*types.read() {
-        None if profile.is_some() => "Loading the AWS resource type list…".to_owned(),
-        Some(Ok(list)) if !list.is_empty() => format!("{} types available. Start typing to see them.", list.len()),
-        Some(Err(p)) => format!("Could not load the type list ({}). You can still type any type name.", p.message),
-        _ => "Pick a profile at the top to get type suggestions, or type any type name.".to_owned(),
-    };
-    let current = form();
-    let property_names: Vec<String> = match &*schema.read() {
-        Some(Some(Ok(s))) => s.properties().iter().map(|p| p.name().to_owned()).collect(),
-        _ => Vec::new(),
-    };
-
-    rsx! {
-        div { class: "flex flex-col gap-4",
-            Container { title: "Rule", description: "Every resource of the type, in the chosen regions, that passes the conditions is a finding.",
-                div { class: "grid grid-cols-1 gap-4 md:grid-cols-2",
-                    Field { label: "Name",
-                        Input { value: "{current.name}", oninput: move |e: FormEvent| form.write().name = e.value() }
-                    }
-                    Field { label: "Resource type", hint: "{types_note}",
-                        div { class: "flex gap-2",
-                            Input {
-                                class: "font-mono",
-                                list: "resource-types",
-                                placeholder: "AWS::EC2::Volume",
-                                value: "{current.resource_type}",
-                                oninput: move |e: FormEvent| form.write().resource_type = e.value(),
-                            }
-                            Button {
-                                variant: ButtonVariant::Outline,
-                                onclick: move |_| schema_for.set(Some(form.read().resource_type.clone())),
-                                "Show properties"
-                            }
-                        }
-                    }
-                }
-                SchemaPanel {
-                    schema: schema.read().clone().flatten(),
-                    loading: asked && schema.read().is_none(),
-                    on_pick: move |name: String| form.write().add_row(&name),
-                }
-                div { class: "flex flex-col gap-2",
-                    div { class: "flex flex-wrap items-center justify-between gap-2",
-                        Label { "Conditions" }
-                        div { class: "flex items-center gap-2",
-                            Select {
-                                class: "w-52",
-                                default_value: if current.match_mode == MatchMode::Any { MATCH_ANY } else { MATCH_ALL },
-                                on_change: move |v: Option<String>| {
-                                    form.write().match_mode = if v.as_deref() == Some(MATCH_ANY) { MatchMode::Any } else { MatchMode::All };
-                                },
-                                SelectTrigger { class: "w-full", SelectValue {} }
-                                SelectContent { class: "w-full",
-                                    SelectGroup {
-                                        SelectOption { value: MATCH_ALL, "{MATCH_ALL}" }
-                                        SelectOption { value: MATCH_ANY, "{MATCH_ANY}" }
-                                    }
-                                }
-                            }
-                            Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| form.write().add_row(""), "Add condition" }
-                        }
-                    }
-                    if current.rows.is_empty() {
-                        p { class: "text-xs text-muted-foreground", "No conditions: every resource of this type is a finding." }
-                    }
-                    for row in current.rows.iter().cloned() {
-                        ConditionRow {
-                            key: "{row.id}",
-                            row: row.clone(),
-                            on_change: move |next: Row| {
-                                if let Some(slot) = form.write().rows.iter_mut().find(|r| r.id == next.id) {
-                                    *slot = next;
-                                }
-                            },
-                            on_remove: move |id: u64| form.write().rows.retain(|r| r.id != id),
-                        }
-                    }
-                    p { class: "text-xs text-muted-foreground",
-                        "Paths: Field, Field.Inner, List[0], List[*], Tags[Key=Owner].Value. "
-                        "\"Does not …\" and \"is missing\" checks also pass when the property is absent."
-                    }
-                }
-            }
-            Card {
-                CardContent { class: "pt-6",
-                    Collapsible {
-                        CollapsibleTrigger { class: "text-sm font-medium hover:underline", "Additional settings" }
-                        CollapsibleContent {
-                            div { class: "grid grid-cols-1 gap-4 pt-4 md:grid-cols-2",
-                                Field { label: "Regions", hint: "Comma separated, such as us-east-1, eu-west-1. Empty means every enabled region.",
-                                    Input {
-                                        class: "font-mono",
-                                        list: "region-hints",
-                                        placeholder: "every enabled region",
-                                        value: "{current.regions}",
-                                        oninput: move |e: FormEvent| form.write().regions = e.value(),
-                                    }
-                                }
-                                Field { label: "Show with each finding", hint: "Property paths, comma separated.",
-                                    Input {
-                                        class: "font-mono",
-                                        list: "property-names",
-                                        placeholder: "Size, Tags[Key=Name].Value",
-                                        value: "{current.show}",
-                                        oninput: move |e: FormEvent| form.write().show = e.value(),
-                                    }
-                                }
-                                Field { label: "Note", hint: "Why this is waste, or what to do about it.",
-                                    Input { value: "{current.note}", oninput: move |e: FormEvent| form.write().note = e.value() }
-                                }
-                                div { class: "flex items-start gap-3",
-                                    Switch {
-                                        checked: current.enabled,
-                                        aria_label: "Rule is on",
-                                        on_change: move |on: bool| form.write().enabled = on,
-                                    }
-                                    div {
-                                        Label { "Rule is on" }
-                                        p { class: "text-xs text-muted-foreground", "Off rules are kept but do not run." }
-                                    }
-                                }
-                                div { class: "flex items-start gap-3",
-                                    Switch {
-                                        checked: current.full_details,
-                                        aria_label: "Read each resource in full",
-                                        on_change: move |on: bool| form.write().full_details = on,
-                                    }
-                                    div {
-                                        Label { "Read each resource in full" }
-                                        p { class: "text-xs text-muted-foreground",
-                                            "Many types list only a few properties. This reads every property, one extra call per resource. "
-                                            "Turn it off only if your conditions use properties the list already has."
-                                        }
-                                    }
-                                }
-                                Field {
-                                    label: "List filter",
-                                    hint: "JSON object for types that need a parent to be listed, such as {{\"ClusterName\": \"prod\"}} for AWS::EKS::Nodegroup. Usually empty.",
-                                    Textarea {
-                                        class: "font-mono",
-                                        rows: 2,
-                                        value: "{current.list_filter}",
-                                        oninput: move |e: FormEvent| form.write().list_filter = e.value(),
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Card {
-                CardContent { class: "pt-6",
-                    Collapsible {
-                        CollapsibleTrigger { class: "text-sm font-medium hover:underline", "Test on a sample resource" }
-                        CollapsibleContent {
-                            div { class: "pt-4",
-                                TryIt { form: current.clone(), sample: sample(), on_sample: move |text: String| sample.set(text) }
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(e) = error() {
-                Alert { variant: AlertVariant::Destructive,
-                    AlertTitle { "The rule was not saved" }
-                    AlertDescription { p { class: "selectable", "{e}" } }
-                }
-            }
-            div { class: "flex justify-end gap-2",
-                Button { variant: ButtonVariant::Ghost, onclick: move |_| on_cancel.call(()), "Cancel" }
-                Button { onclick: save, if create { "Create rule" } else { "Save changes" } }
-            }
-        }
-        datalist { id: "resource-types",
-            for name in type_names {
-                option { value: "{name}" }
-            }
-        }
-        datalist { id: "region-hints",
-            for region in REGION_HINTS {
-                option { value: "{region}" }
-            }
-        }
-        datalist { id: "property-names",
-            for name in property_names {
-                option { value: "{name}" }
-            }
-        }
-    }
-}
-
-async fn load_types(profile: Option<ProfileName>) -> Result<Vec<ResourceType>, Problem> {
+pub(crate) async fn load_types(profile: Option<ProfileName>) -> Result<Vec<ResourceType>, Problem> {
     let Some(profile) = profile else { return Ok(Vec::new()) };
     let session = Session::connect(profile).await?;
     Ok(fetch_resource_types(&session).await?)
 }
 
-async fn load_schema(profile: Option<ProfileName>, wanted: Option<String>) -> Option<Result<ResourceSchema, Problem>> {
+pub(crate) async fn load_schema(profile: Option<ProfileName>, wanted: Option<String>) -> Option<Result<ResourceSchema, Problem>> {
     let wanted = wanted?;
     let Some(profile) = profile else {
         return Some(Err(Problem::input("Pick a profile at the top to read resource types from AWS.")));
@@ -1010,150 +763,13 @@ async fn load_schema(profile: Option<ProfileName>, wanted: Option<String>) -> Op
 
 /// A label, a control, and an optional hint below it.
 #[component]
-fn Field(label: String, #[props(into, optional)] hint: Option<String>, children: Element) -> Element {
+pub(crate) fn Field(label: String, #[props(into, optional)] hint: Option<String>, children: Element) -> Element {
     rsx! {
         div { class: "flex flex-col gap-1.5",
             Label { "{label}" }
             {children}
             if let Some(hint) = hint {
                 p { class: "text-xs text-muted-foreground", "{hint}" }
-            }
-        }
-    }
-}
-
-#[component]
-fn ConditionRow(row: Row, on_change: EventHandler<Row>, on_remove: EventHandler<u64>) -> Element {
-    let kind = row.op.value_kind();
-    let placeholder = match kind {
-        ValueKind::List => "a, b, c",
-        ValueKind::Number => "100",
-        ValueKind::Days => "90",
-        ValueKind::None => "no value needed",
-        _ => "gp2",
-    };
-    let (for_path, for_op, for_value) = (row.clone(), row.clone(), row.clone());
-    let id = row.id;
-    rsx! {
-        div { class: "grid grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-2",
-            Input {
-                class: "font-mono",
-                list: "property-names",
-                placeholder: "VolumeType",
-                value: "{row.path}",
-                oninput: move |e: FormEvent| on_change.call(Row { path: e.value(), ..for_path.clone() }),
-            }
-            Select {
-                class: "w-full",
-                default_value: row.op.label(),
-                on_change: move |v: Option<String>| {
-                    let op = v.and_then(|label| Operator::ALL.into_iter().find(|o| o.label() == label)).unwrap_or(for_op.op);
-                    let value = if op.value_kind() == ValueKind::None { String::new() } else { for_op.value.clone() };
-                    on_change.call(Row { op, value, ..for_op.clone() });
-                },
-                SelectTrigger { class: "w-full", SelectValue {} }
-                SelectContent { class: "w-56",
-                    SelectGroup {
-                        for op in Operator::ALL {
-                            SelectOption { key: "{op.slug()}", value: op.label(), "{op.label()}" }
-                        }
-                    }
-                }
-            }
-            Input {
-                class: "font-mono",
-                placeholder,
-                disabled: kind == ValueKind::None,
-                value: "{row.value}",
-                oninput: move |e: FormEvent| on_change.call(Row { value: e.value(), ..for_value.clone() }),
-            }
-            Button { variant: ButtonVariant::Ghost, size: ButtonSize::IconSm, title: "Remove condition", onclick: move |_| on_remove.call(id), "×" }
-        }
-    }
-}
-
-/// The resource type's properties, from its CloudFormation schema. Click one to add it.
-#[component]
-fn SchemaPanel(schema: Option<Result<ResourceSchema, Problem>>, loading: bool, on_pick: EventHandler<String>) -> Element {
-    if loading {
-        return rsx! { Loading { text: "Reading the type's properties…" } };
-    }
-    match schema {
-        None => rsx! {},
-        Some(Err(problem)) => rsx! { ProblemView { problem } },
-        Some(Ok(schema)) => {
-            let shown: BTreeSet<&str> = schema.properties().iter().map(hawkins_core::PropertyInfo::name).collect();
-            rsx! {
-                div { class: "flex flex-col gap-2 rounded-lg border bg-muted p-3",
-                    div { class: "flex flex-wrap items-center gap-2",
-                        span { class: "text-xs font-medium", "{schema.resource_type()} has {shown.len()} properties. Click one to add a condition." }
-                        if !schema.can_list() {
-                            Badge { variant: BadgeVariant::Destructive, "This type cannot be listed, so a rule on it finds nothing" }
-                        }
-                        if !schema.list_inputs().is_empty() {
-                            Badge { variant: BadgeVariant::Warning, "Needs a list filter with: {schema.list_inputs().join(\", \")}" }
-                        }
-                    }
-                    div { class: "flex max-h-48 flex-wrap gap-1.5 overflow-y-auto",
-                        for prop in schema.properties().iter().cloned() {
-                            button {
-                                key: "{prop.name()}",
-                                r#type: "button",
-                                class: "rounded-md border bg-secondary px-2 py-0.5 font-mono text-xs hover:bg-accent",
-                                title: if prop.description().is_empty() { prop.kind().to_owned() } else { format!("{}: {}", prop.kind(), prop.description()) },
-                                onclick: move |_| on_pick.call(prop.name().to_owned()),
-                                "{prop.name()}"
-                                if prop.is_read_only() { span { class: "ml-1 text-muted-foreground", "ro" } }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Tests the rule on pasted resource JSON, with no AWS call.
-#[component]
-fn TryIt(form: Editing, sample: String, on_sample: EventHandler<String>) -> Element {
-    let outcome: Option<Result<(bool, String), String>> = if sample.trim().is_empty() {
-        None
-    } else {
-        let id = RuleId::from_name(&form.name, &BTreeSet::new());
-        Some(
-            AuditRule::new(&form.to_draft(&id))
-                .map_err(|e| format!("The rule is not valid yet: {e}"))
-                .and_then(|rule| {
-                    let props: serde_json::Value =
-                        serde_json::from_str(&sample).map_err(|e| format!("Not valid JSON: {e}"))?;
-                    let today = Date::today_utc().map_err(|e| e.to_string())?;
-                    Ok((rule.matches(&props, today), rule.describe(&props)))
-                }),
-        )
-    };
-    rsx! {
-        div { class: "flex flex-col gap-2",
-            Label { "Try it" }
-            p { class: "text-xs text-muted-foreground",
-                "Paste one resource's properties as JSON (for example from aws cloudcontrol get-resource) to see if the rule matches. Nothing is sent to AWS."
-            }
-            Textarea {
-                class: "font-mono text-xs",
-                rows: 4,
-                placeholder: "{{\"VolumeType\": \"gp2\", \"Size\": 100}}",
-                value: "{sample}",
-                oninput: move |e: FormEvent| on_sample.call(e.value()),
-            }
-            match outcome {
-                None => rsx! {},
-                Some(Ok((true, detail))) => rsx! {
-                    div { class: "flex items-center gap-2",
-                        Badge { variant: BadgeVariant::Warning, "Match: this would be a finding" }
-                        if !detail.is_empty() { span { class: "font-mono text-xs text-muted-foreground", "{detail}" } }
-                    }
-                },
-                Some(Ok((false, _))) => rsx! { Badge { variant: BadgeVariant::Success, "No match" } },
-                Some(Err(e)) => rsx! { p { class: "text-xs text-destructive", "{e}" } },
             }
         }
     }

@@ -375,7 +375,7 @@ impl fmt::Display for PropertyPath {
 }
 
 /// Text of a string, number, or boolean. `None` for objects, lists, and null.
-fn scalar_text(value: &Value) -> Option<String> {
+pub(crate) fn scalar_text(value: &Value) -> Option<String> {
     match value {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
@@ -394,7 +394,7 @@ fn number(value: &Value) -> Option<f64> {
 }
 
 /// A date from ISO text (`2024-05-01` or `2024-05-01T10:00:00Z`) or Unix seconds or milliseconds.
-fn date(value: &Value) -> Option<Date> {
+pub(crate) fn date(value: &Value) -> Option<Date> {
     let secs = match value {
         Value::String(s) => {
             if let Some(day) = s.get(..10).and_then(|d| Date::parse_iso(d).ok()) {
@@ -644,6 +644,29 @@ impl Condition {
         &self.value_text
     }
 
+    /// The condition as plain words, such as `Tag Owner is missing` or
+    /// `CreateTime is older than 90 days`.
+    #[must_use]
+    pub fn phrase(&self) -> String {
+        let field = crate::sample::field_label(self.path.as_str());
+        let value = &self.value_text;
+        match self.op {
+            Operator::OlderThanDays => format!("{field} is older than {value} days"),
+            Operator::NewerThanDays => format!("{field} is newer than {value} days"),
+            Operator::StartsWith => format!("{field} starts with {}", or_list(value)),
+            Operator::OneOf => format!("{field} is {}", or_list(value)),
+            Operator::NotOneOf => format!("{field} is not {}", or_list(value)),
+            op if value.is_empty() => format!("{field} {}", op.label()),
+            op => format!("{field} {} {value}", op.label()),
+        }
+    }
+
+    /// The values the path finds, as short text.
+    #[must_use]
+    pub fn found(&self, props: &Value) -> Vec<String> {
+        self.path.find(props).into_iter().map(display_value).collect()
+    }
+
     /// True if the resource properties pass this condition on `today`.
     #[must_use]
     pub fn test(&self, props: &Value, today: Date) -> bool {
@@ -684,6 +707,15 @@ impl Condition {
     }
 }
 
+/// `a, b, c` as `a, b, or c`.
+fn or_list(text: &str) -> String {
+    let items: Vec<&str> = text.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    match items.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => items.join(""),
+    }
+}
+
 /// Whole days from `when` to `today`. `None` if `when` is after `today`.
 fn age_days(when: Date, today: Date) -> Option<u64> {
     today.unix_days().checked_sub(when.unix_days())
@@ -710,6 +742,25 @@ impl MatchMode {
         }
     }
 
+    /// Combines condition results. With no conditions, both modes pass: every resource
+    /// is a finding.
+    #[must_use]
+    pub fn combine(self, mut passes: impl Iterator<Item = bool>) -> bool {
+        match self {
+            Self::Any => {
+                let mut any_seen = false;
+                for pass in passes {
+                    if pass {
+                        return true;
+                    }
+                    any_seen = true;
+                }
+                !any_seen
+            }
+            _ => passes.all(|p| p),
+        }
+    }
+
     /// Looks up a mode by its [`slug`](Self::slug).
     #[must_use]
     pub fn from_slug(slug: &str) -> Option<Self> {
@@ -725,8 +776,8 @@ impl MatchMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RegionScope {
-    /// Every region enabled for the account.
-    All,
+    /// The regions picked in the app's settings ([`crate::AuditRegions`]).
+    Default,
     /// Only these regions. Never empty.
     Only(BTreeSet<Region>),
 }
@@ -747,7 +798,7 @@ pub struct RuleDraft {
     pub enabled: bool,
     /// CloudFormation type, such as `AWS::EC2::Volume`.
     pub resource_type: String,
-    /// Region codes. Empty means every enabled region.
+    /// Region codes. Empty means the app's default regions ([`crate::AuditRegions`]).
     #[serde(default)]
     pub regions: Vec<String>,
     /// `all` or `any`.
@@ -827,7 +878,7 @@ impl AuditRule {
             .filter(|r| !r.is_empty())
             .map(|r| Region::new(r).map_err(|_| AuditError::BadRegion(r.to_owned())))
             .collect::<Result<_, _>>()?;
-        let regions = if regions.is_empty() { RegionScope::All } else { RegionScope::Only(regions) };
+        let regions = if regions.is_empty() { RegionScope::Default } else { RegionScope::Only(regions) };
 
         let match_mode =
             MatchMode::from_slug(draft.match_mode.trim()).ok_or_else(|| AuditError::UnknownMatchMode(draft.match_mode.clone()))?;
@@ -891,7 +942,7 @@ impl AuditRule {
             enabled: self.enabled,
             resource_type: self.resource_type.as_str().to_owned(),
             regions: match &self.regions {
-                RegionScope::All => Vec::new(),
+                RegionScope::Default => Vec::new(),
                 RegionScope::Only(set) => set.iter().map(|r| r.as_str().to_owned()).collect(),
             },
             match_mode: self.match_mode.slug().to_owned(),
@@ -985,10 +1036,7 @@ impl AuditRule {
     /// True if a resource with these properties is a finding on `today`.
     #[must_use]
     pub fn matches(&self, props: &Value, today: Date) -> bool {
-        match self.match_mode {
-            MatchMode::All => self.conditions.iter().all(|c| c.test(props, today)),
-            MatchMode::Any => self.conditions.is_empty() || self.conditions.iter().any(|c| c.test(props, today)),
-        }
+        self.match_mode.combine(self.conditions.iter().map(|c| c.test(props, today)))
     }
 
     /// Text for a finding: each shown path and the values it found, such as
@@ -1020,7 +1068,7 @@ impl From<AuditRule> for RuleDraft {
 }
 
 /// A property value as short text: scalars as is, objects and lists as compact JSON.
-fn display_value(value: &Value) -> String {
+pub(crate) fn display_value(value: &Value) -> String {
     let text = scalar_text(value).unwrap_or_else(|| value.to_string());
     if text.chars().count() > MAX_SHOWN_VALUE_CHARS {
         let mut cut: String = text.chars().take(MAX_SHOWN_VALUE_CHARS).collect();
@@ -1592,22 +1640,32 @@ pub struct AuditReport {
     rules_run: BTreeSet<RuleId>,
     resources_checked: u64,
     errors: Vec<ScanError>,
+    refused_regions: BTreeSet<Region>,
 }
 
 impl AuditReport {
-    /// Builds a report. Findings and errors are sorted and de-duplicated.
+    /// Builds a report. Findings and errors are sorted and de-duplicated. `refused_regions`
+    /// are regions where AWS denied every scan, such as regions an organization blocks.
     #[must_use]
     pub fn new(
         mut findings: Vec<Finding>,
         rules_run: BTreeSet<RuleId>,
         resources_checked: u64,
         mut errors: Vec<ScanError>,
+        refused_regions: BTreeSet<Region>,
     ) -> Self {
         findings.sort();
         findings.dedup();
         errors.sort();
         errors.dedup();
-        Self { findings, rules_run, resources_checked, errors }
+        Self { findings, rules_run, resources_checked, errors, refused_regions }
+    }
+
+    /// Regions where AWS denied access to every scan, so they were skipped. Not errors:
+    /// usually the account or organization does not allow those regions.
+    #[must_use]
+    pub const fn refused_regions(&self) -> &BTreeSet<Region> {
+        &self.refused_regions
     }
 
     /// All findings, sorted by rule, region, then resource.
@@ -1786,6 +1844,44 @@ mod tests {
         let Ok(text) = serde_json::to_string(&config) else { panic!("encodes") };
         let back: Result<AuditConfig, _> = serde_json::from_str(&text);
         assert_eq!(back.ok(), Some(config));
+    }
+
+    /// Each example flags a wasteful resource and passes a good one. The samples follow the
+    /// shape Cloud Control `GetResource` returns: properties AWS has no value for are left out.
+    #[test]
+    fn examples_flag_waste_and_pass_good_resources() {
+        let tag = |k: &str, v: &str| json!({"Key": k, "Value": v});
+        let cases: Vec<(&str, Value, Value)> = vec![
+            ("gp2-volumes", json!({"VolumeId": "vol-1", "VolumeType": "gp2", "Size": 8}), json!({"VolumeType": "gp3"})),
+            ("untagged-instances", json!({"InstanceId": "i-1", "InstanceType": "t3.micro"}), json!({"Tags": [tag("Name", "web")]})),
+            ("untagged-instances", json!({"Tags": []}), json!({"Tags": [tag("Owner", "me")]})),
+            ("missing-owner-tag", json!({"Tags": [tag("Name", "web")]}), json!({"Tags": [tag("Owner", "me")]})),
+            ("missing-owner-tag", json!({"InstanceType": "t3.micro"}), json!({"Tags": [tag("Owner", "me"), tag("Name", "x")]})),
+            ("old-generation-instances", json!({"InstanceType": "m4.large"}), json!({"InstanceType": "m7g.large"})),
+            ("old-generation-instances", json!({"InstanceType": "t2.micro"}), json!({"InstanceType": "t3.micro"})),
+            ("logs-never-expire", json!({"LogGroupName": "/aws/lambda/x", "Arn": "arn"}), json!({"RetentionInDays": 30})),
+            ("lambda-x86", json!({"FunctionName": "f", "Architectures": ["x86_64"]}), json!({"Architectures": ["arm64"]})),
+            ("lambda-x86", json!({"FunctionName": "f"}), json!({"Architectures": ["arm64"]})),
+            ("dynamodb-provisioned", json!({"BillingMode": "PROVISIONED"}), json!({"BillingMode": "PAY_PER_REQUEST"})),
+            ("dynamodb-provisioned", json!({"TableName": "t"}), json!({"BillingMode": "PAY_PER_REQUEST"})),
+            (
+                "ecr-no-lifecycle",
+                json!({"RepositoryName": "r"}),
+                json!({"LifecyclePolicy": {"LifecyclePolicyText": "{}", "RegistryId": "1"}}),
+            ),
+            ("rds-gp2", json!({"StorageType": "gp2", "AllocatedStorage": "100"}), json!({"StorageType": "gp3"})),
+            ("s3-no-lifecycle", json!({"BucketName": "b"}), json!({"LifecycleConfiguration": {"Rules": [{"Status": "Enabled"}]}})),
+            ("s3-no-lifecycle", json!({"LifecycleConfiguration": {"Rules": []}}), json!({"LifecycleConfiguration": {"Rules": [{"Id": "x"}]}})),
+        ];
+        let rules: Vec<AuditRule> = example_rules().iter().filter_map(|d| AuditRule::new(d).ok()).collect();
+        let find = |id: &str| rules.iter().find(|r| r.id().as_str() == id).cloned();
+        for (id, waste, good) in cases {
+            let Some(rule) = find(id) else { panic!("no example {id}") };
+            assert!(rule.matches(&waste, today()), "{id} should flag {waste}");
+            assert!(!rule.matches(&good, today()), "{id} should pass {good}");
+        }
+        let Some(nat) = find("nat-gateways") else { panic!("no nat example") };
+        assert!(nat.matches(&json!({"NatGatewayId": "nat-1"}), today()), "no conditions lists every gateway");
     }
 
     #[test]

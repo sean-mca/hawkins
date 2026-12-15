@@ -20,6 +20,10 @@ const OP: &str = "sts:GetCallerIdentity";
 pub struct Session {
     profile: ProfileName,
     account: AccountId,
+    /// The region the profile sets, before the `us-east-1` fallback.
+    profile_region: Option<Region>,
+    /// The region `config` points at: the profile's, or `us-east-1`.
+    default_region: Region,
     config: SdkConfig,
 }
 
@@ -37,12 +41,17 @@ impl Session {
             .retry_config(RetryConfig::standard().with_max_attempts(MAX_ATTEMPTS))
             .load()
             .await;
+        let profile_region = loaded.region().and_then(|r| Region::new(r.as_ref()).ok());
         // A profile without a region still works: STS and billing calls go to us-east-1.
         let config = if loaded.region().is_some() {
             loaded
         } else {
             loaded.to_builder().region(SdkRegion::from_static(BILLING_REGION)).build()
         };
+
+        let home = config.region().map_or(BILLING_REGION, SdkRegion::as_ref);
+        let default_region =
+            Region::new(home).map_err(|e| FetchError::bad_data(&profile, "profile region", e.to_string()))?;
 
         let identity = aws_sdk_sts::Client::new(&config)
             .get_caller_identity()
@@ -53,7 +62,7 @@ impl Session {
             .account()
             .ok_or_else(|| FetchError::bad_data(&profile, OP, "no account id"))?;
         let account = AccountId::new(raw).map_err(|e| FetchError::bad_data(&profile, OP, e.to_string()))?;
-        Ok(Self { profile, account, config })
+        Ok(Self { profile, account, profile_region, default_region, config })
     }
 
     /// The profile name.
@@ -72,6 +81,19 @@ impl Session {
     #[must_use]
     pub fn home_region(&self) -> Option<&str> {
         self.config.region().map(SdkRegion::as_ref)
+    }
+
+    /// The region set in the profile (`region =` in `~/.aws/config`, or `AWS_REGION`),
+    /// if any.
+    #[must_use]
+    pub const fn profile_region(&self) -> Option<&Region> {
+        self.profile_region.as_ref()
+    }
+
+    /// The profile's region, or `us-east-1` if it sets none.
+    #[must_use]
+    pub const fn default_region(&self) -> &Region {
+        &self.default_region
     }
 
     /// SDK config pointed at the billing region.

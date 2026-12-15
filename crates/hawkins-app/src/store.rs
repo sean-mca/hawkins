@@ -1,4 +1,5 @@
-//! Saved settings: audit rules (`audit.json`) and Explore queries (`queries.json`).
+//! Saved settings: audit rules (`audit.json`), Explore queries (`queries.json`), and app
+//! settings such as audit regions (`settings.json`).
 //!
 //! Stored as JSON in `~/Library/Application Support/Hawkins/`. Each file is read through its
 //! type's own validation, so a bad file is reported, never half used, and never overwritten
@@ -16,6 +17,8 @@ const DIR: &str = "Library/Application Support/Hawkins";
 pub(crate) const RULES: &str = "audit.json";
 /// Saved Explore queries, read as [`hawkins_core::QueryBook`].
 pub(crate) const QUERIES: &str = "queries.json";
+/// App settings, read as [`hawkins_core::Settings`].
+pub(crate) const SETTINGS: &str = "settings.json";
 
 /// Why a settings file could not be read or saved.
 #[derive(Debug, Error)]

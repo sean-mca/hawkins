@@ -19,6 +19,9 @@ const TRANSIENT_CODES: [&str; 8] = [
     "InternalFailure",
 ];
 
+/// Error codes AWS uses when a policy denies the call.
+const ACCESS_DENIED_CODES: [&str; 3] = ["AccessDeniedException", "AccessDenied", "UnauthorizedOperation"];
+
 /// A failed AWS call for one profile.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -80,13 +83,20 @@ impl FetchError {
         if lower.contains("sso") || lower.contains("session token") || code == "ExpiredToken" || code == "ExpiredTokenException" {
             return Some(format!("Log in again: aws sso login --profile {profile}"));
         }
-        if code == "AccessDeniedException" || code == "AccessDenied" || code == "UnauthorizedOperation" {
+        if ACCESS_DENIED_CODES.contains(&code) {
             return Some("This profile lacks permission for this call.".to_owned());
         }
         if code == "DataUnavailableException" {
             return Some("Cost Explorer has no data yet for this account.".to_owned());
         }
         None
+    }
+
+    /// True if AWS said the caller may not make this call (HTTP 403 style), for example
+    /// because of an IAM policy or an organization rule that blocks a region.
+    #[must_use]
+    pub fn is_access_denied(&self) -> bool {
+        matches!(self, Self::Refused { code: Some(code), .. } if ACCESS_DENIED_CODES.contains(&code.as_str()))
     }
 
     pub(crate) fn bad_data(profile: &ProfileName, operation: &'static str, reason: impl Into<String>) -> Self {

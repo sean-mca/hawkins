@@ -86,13 +86,19 @@ The sidebar has four pages.
 - One table of every resource that matches one of your rules.
 - Filter by rule, profile, region, or type, with "is" or "is not".
 - Click a row to see all of the resource's properties in a side panel.
-- If part of the audit failed (for example, one region), a warning shows above the table.
+- **Regions** (top of the page): where rules with no regions of their own look.
+  - **Profile's region** (default): the `region` set in each AWS profile. A profile with no region uses `us-east-1`.
+  - **All enabled regions**: every region turned on for the account.
+  - **Chosen regions**: only the regions you pick.
+- If AWS denies access to a whole region (for example, your organization blocks it), Hawkins
+  skips that region and lists it in one short note. It is not counted as a failure.
+- If part of the audit failed for another reason, a warning shows above the table.
 - Hawkins has no built-in checks. You decide what counts as waste in **Audit rules**.
 
 **Audit rules**
 - A rule has:
   - a resource type, such as `AWS::EC2::Volume` (any CloudFormation type),
-  - the regions to look in (empty means every enabled region),
+  - the regions to look in (empty means the **Regions** setting on the Audit page),
   - conditions on the resource's properties, and whether all or any must pass,
   - the properties to show with each finding.
 - Example conditions:
@@ -100,8 +106,12 @@ The sidebar has four pages.
   - `Tags[Key=Owner].Value` is missing
   - `CreateTime` is older than `90` days
 - **Create rule:** start blank, or from a template. Templates are only starting points; change them as you like.
-- **Show properties** lists the type's properties. Click one to add a condition.
-- **Try it:** paste a resource's JSON to test the rule. This makes no AWS call.
+- **Sample:** pick a type and Hawkins reads up to 25 real resources of it (first picked profile, the profile's region or a sample region you set). This only reads. Samples stay in memory, never on disk.
+- **Conditions:** pick a field from the sample, a check, and a value. Fields show how often they are set; values show how often they appear. Tags show as plain fields, such as "Tag Owner".
+- Click a sampled resource to see its properties. **Add** turns a value into a condition. **Show** adds it to each finding.
+- Every change is tested on the sample at once: "Matches N of M sampled", and a Finding or No match per resource. No AWS call.
+- Hawkins tells you when a field comes only from a full read, or when full reads are not needed.
+- The rule reads as one sentence, such as "EC2 Volume where VolumeType equals gp2". An empty name uses it.
 - Select a rule in the list to edit, duplicate, delete, or move it.
 - Hawkins asks before you leave a page with unsaved changes.
 

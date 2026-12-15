@@ -12,7 +12,7 @@ mod explore;
 mod profiles;
 mod session;
 
-pub use audit::{MAX_RESOURCES_PER_SCAN, fetch_audit, fetch_resource_schema, fetch_resource_types};
+pub use audit::{MAX_RESOURCES_PER_SCAN, fetch_audit, fetch_resource_schema, fetch_resource_types, fetch_samples};
 pub use cost::{Dashboard, fetch_dashboard, fetch_trend};
 pub use error::{FetchError, ProfileError};
 pub use explore::{fetch_dimension_values, fetch_explore, fetch_tag_keys, fetch_tag_values};

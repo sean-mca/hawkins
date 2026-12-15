@@ -81,9 +81,10 @@ async fn round_trip() {
         println!("example rules invalid");
         return;
     };
-    match fetch_audit(&session, today, &config).await {
+    match fetch_audit(&session, today, &config, &hawkins_core::AuditRegions::ProfileDefault).await {
         Ok(a) => {
             println!("{} findings, {} resources checked, {} scan errors", a.findings().len(), a.resources_checked(), a.errors().len());
+            println!("{} regions refused access", a.refused_regions().len());
             for (rule, count) in a.count_by_rule() {
                 println!("  {rule}: {count}");
             }

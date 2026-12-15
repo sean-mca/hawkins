@@ -11,6 +11,7 @@
 //! native macOS glass layer.
 
 mod audit;
+mod builder;
 mod chart;
 mod explore;
 mod export;
@@ -29,7 +30,7 @@ use dioxus::desktop::tao::platform::macos::WindowBuilderExtMacOS;
 use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
 use hawkins_aws::discover_profiles;
-use hawkins_core::{AuditConfig, AuditReport, ProfileName};
+use hawkins_core::{AuditConfig, AuditReport, ProfileName, Settings};
 use window_vibrancy::{NSVisualEffectMaterial, NSVisualEffectState};
 
 use crate::audit::{AuditFilter, AuditPage, load_audit};
@@ -94,6 +95,8 @@ pub(crate) struct AppState {
     pub(crate) audit_config: Signal<AuditConfig>,
     /// Why the saved rules could not be read, if they could not.
     pub(crate) config_problem: Signal<Option<String>>,
+    /// App settings, such as where audit rules look by default. The audit re-runs when they change.
+    pub(crate) settings: Signal<Settings>,
     /// Messages at the top of the page.
     pub(crate) flash: Signal<Vec<nav::Flash>>,
     pub(crate) next_flash: Signal<u64>,
@@ -142,20 +145,35 @@ fn App() -> Element {
     };
     let audit_config = use_signal(move || start_config);
     let config_problem = use_signal(move || start_problem);
+    let settings_loaded = use_hook(|| store::load::<Settings>(store::SETTINGS).map_err(|e| store::describe(&e)));
+    let (start_settings, settings_problem) = match settings_loaded {
+        Ok(s) => (s, None),
+        Err(e) => (Settings::default(), Some(e)),
+    };
+    let settings = use_signal(move || start_settings);
     let state = use_context_provider(|| AppState {
         selected,
         page,
         generation,
         audit_config,
         config_problem,
+        settings,
         flash: Signal::new(Vec::new()),
         next_flash: Signal::new(0),
         dirty: Signal::new(false),
         pending: Signal::new(None),
         audit_filters: Signal::new(Vec::new()),
     });
+    // A bad settings file is reported once; the defaults are used and the file is left alone
+    // until the user changes a setting.
+    use_hook(move || {
+        if let Some(problem) = settings_problem {
+            state.error(format!("{problem}. Using default settings."));
+        }
+    });
     let form = use_context_provider(ExploreState::new);
     use_context_provider(|| ProfileList(profiles.clone()));
+    use_context_provider(|| builder::SampleCache(Signal::new(std::collections::BTreeMap::new())));
 
     let overview = use_feed(
         move || page.read().section() == Section::Overview,
@@ -173,10 +191,10 @@ fn App() -> Element {
     // The rule page shows the latest findings too, so the audit runs there as well.
     let audit = use_feed(
         move || matches!(*page.read(), Page::Audit | Page::Rule(_)),
-        move || (state.picked(), generation(), audit_config()),
-        |(picked, _, config)| async move {
+        move || (state.picked(), generation(), audit_config(), settings.read().audit_regions().clone()),
+        |(picked, _, config, regions)| async move {
             config.enabled().next()?;
-            run_all(picked, move |p| load_audit(p, config.clone())).await
+            run_all(picked, move |p| load_audit(p, config.clone(), regions.clone())).await
         },
     );
     use_context_provider(|| Feeds { overview, explore, audit });

@@ -5,7 +5,9 @@
 use dioxus::prelude::*;
 use hawkins_aws::{Session, fetch_audit};
 use hawkins_core::export::audit_csv;
-use hawkins_core::{AuditConfig, AuditReport, Date, Finding, ProfileName};
+use std::collections::BTreeSet;
+
+use hawkins_core::{AuditConfig, AuditRegions, AuditReport, Date, Finding, ProfileName, Region, Settings};
 
 use crate::feed::{BatchRef, ProfileErrors, Refresh, SkeletonRows, snapshot};
 use crate::nav::{Page, PageHeader};
@@ -15,17 +17,22 @@ use crate::ui::badge::{Badge, BadgeVariant};
 use crate::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::ui::card::{Card, CardContent};
 use crate::ui::collapsible::{Collapsible, CollapsibleContent, CollapsibleTrigger};
+use crate::ui::multi_select::{MultiSelect, MultiSelectContent, MultiSelectGroup, MultiSelectOption, MultiSelectTrigger};
 use crate::ui::empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle};
 use crate::ui::sheet::{Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle};
 use crate::ui::table::{Table, TableBody, TableCell, TableHead, TableHeader, TableRow, TableWrapper};
-use crate::{AppState, Feeds};
+use crate::{AppState, Feeds, store};
 
 /// Rows shown in the findings table. The CSV always has every finding.
 const TABLE_ROWS: usize = 300;
 
-pub(crate) async fn load_audit(profile: ProfileName, config: AuditConfig) -> Result<Loaded<AuditReport>, Problem> {
+pub(crate) async fn load_audit(
+    profile: ProfileName,
+    config: AuditConfig,
+    regions: AuditRegions,
+) -> Result<Loaded<AuditReport>, Problem> {
     let session = Session::connect(profile).await?;
-    let value = fetch_audit(&session, Date::today_utc()?, &config).await?;
+    let value = fetch_audit(&session, Date::today_utc()?, &config, &regions).await?;
     let csv = audit_csv(session.profile(), session.account(), &value);
     Ok(Loaded { account: session.account().clone(), value, csv })
 }
@@ -120,6 +127,7 @@ pub(crate) fn AuditPage() -> Element {
             title: "Audit",
             description: "Resources that match your audit rules ({on} on).",
             actions: rsx! {
+                RegionPicker {}
                 if on > 0 { Refresh { at: batch.as_ref().map(|b| b.at.clone()), busy } }
                 Button { variant: ButtonVariant::Outline, size: ButtonSize::Sm, onclick: move |_| state.go(Page::Rules), "Manage rules" }
             },
@@ -169,6 +177,14 @@ fn Findings(batch: BatchRef<AuditReport>, profiles: Vec<ProfileName>) -> Element
     let rules_run = loaded.iter().flat_map(|(_, r)| r.rules_run().iter()).collect::<std::collections::BTreeSet<_>>().len();
     let errors: Vec<(&ProfileName, &hawkins_core::ScanError)> =
         loaded.iter().flat_map(|(p, r)| r.errors().iter().map(move |e| (*p, e))).collect();
+    let refused: Vec<String> = loaded
+        .iter()
+        .filter(|(_, r)| !r.refused_regions().is_empty())
+        .map(|(p, r)| {
+            let names: Vec<&str> = r.refused_regions().iter().map(Region::as_str).collect();
+            if several { format!("{p}: {}", names.join(", ")) } else { names.join(", ") }
+        })
+        .collect();
 
     // Values offered by the filter form, from the findings themselves.
     let mut values: Vec<(AuditField, String, String)> = Vec::new();
@@ -189,6 +205,20 @@ fn Findings(batch: BatchRef<AuditReport>, profiles: Vec<ProfileName>) -> Element
 
     rsx! {
         ProfileErrors { failed }
+        if !refused.is_empty() {
+            Alert { class: "mb-4",
+                AlertTitle { "Some regions were skipped: AWS denied access there" }
+                AlertDescription {
+                    p { class: "text-sm",
+                        "This is normal when your organization blocks regions you do not use. "
+                        "To stop checking them, pick other regions at the top of this page."
+                    }
+                    for line in refused {
+                        p { class: "selectable font-mono text-xs", "{line}" }
+                    }
+                }
+            }
+        }
         if !errors.is_empty() {
             Alert { class: "mb-4 border-warning/50",
                 AlertTitle { "{errors.len()} parts of the audit failed, so some resources were not checked" }
@@ -408,6 +438,144 @@ fn Details(open: Option<(ProfileName, Finding)>, on_close: EventHandler<()>) -> 
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Region codes offered in the picker. Chosen regions not in this list are shown too.
+const REGION_CODES: [&str; 33] = [
+    "us-east-1",
+    "us-east-2",
+    "us-west-1",
+    "us-west-2",
+    "ca-central-1",
+    "ca-west-1",
+    "mx-central-1",
+    "sa-east-1",
+    "eu-west-1",
+    "eu-west-2",
+    "eu-west-3",
+    "eu-central-1",
+    "eu-central-2",
+    "eu-north-1",
+    "eu-south-1",
+    "eu-south-2",
+    "af-south-1",
+    "me-south-1",
+    "me-central-1",
+    "il-central-1",
+    "ap-south-1",
+    "ap-south-2",
+    "ap-east-1",
+    "ap-northeast-1",
+    "ap-northeast-2",
+    "ap-northeast-3",
+    "ap-southeast-1",
+    "ap-southeast-2",
+    "ap-southeast-3",
+    "ap-southeast-4",
+    "ap-southeast-5",
+    "ap-southeast-7",
+    "us-gov-west-1",
+];
+
+const MODE_PROFILE: &str = "profile";
+const MODE_ALL: &str = "all";
+const MODE_CHOSEN: &str = "chosen";
+
+/// Saves the audit region setting and applies it. A bad settings file is moved to `.bak`
+/// first, so it is never overwritten.
+fn save_regions(mut state: AppState, regions: AuditRegions) {
+    if *state.settings.read().audit_regions() == regions {
+        return;
+    }
+    let mut moved = None;
+    if matches!(store::load::<Settings>(store::SETTINGS), Err(store::StoreError::Parse { .. })) {
+        match store::set_aside(store::SETTINGS) {
+            Ok(path) => moved = Some(path),
+            Err(e) => return state.error(store::describe(&e)),
+        }
+    }
+    let settings = Settings::new(regions);
+    match store::save(store::SETTINGS, &settings) {
+        Ok(_) => {
+            if let Some(path) = moved {
+                state.success(format!("The old settings file could not be read. It was moved to {}.", path.display()));
+            }
+            state.settings.set(settings);
+        }
+        Err(e) => state.error(store::describe(&e)),
+    }
+}
+
+/// Where rules with no regions of their own look: each profile's region, every enabled
+/// region, or a chosen list. Saved in `settings.json`.
+#[component]
+fn RegionPicker() -> Element {
+    let state = use_context::<AppState>();
+    let current = state.settings.read().audit_regions().clone();
+    let mut mode = use_signal(|| current.mode().to_owned());
+    let chosen = use_signal(|| current.regions().iter().map(|r| r.as_str().to_owned()).collect::<BTreeSet<String>>());
+
+    // Save the chosen list as it changes. An empty list is not saved.
+    use_effect(move || {
+        let picked = chosen.read().clone();
+        if mode.read().as_str() != MODE_CHOSEN {
+            return;
+        }
+        let regions: BTreeSet<Region> = picked.iter().filter_map(|r| Region::new(r).ok()).collect();
+        if let Ok(value) = AuditRegions::chosen(regions) {
+            save_regions(state, value);
+        }
+    });
+
+    let options = vec![
+        (MODE_PROFILE.to_owned(), "Profile's region".to_owned()),
+        (MODE_ALL.to_owned(), "All enabled regions".to_owned()),
+        (MODE_CHOSEN.to_owned(), "Chosen regions".to_owned()),
+    ];
+    let mut codes: BTreeSet<String> = REGION_CODES.iter().map(|c| (*c).to_owned()).collect();
+    codes.extend(chosen.read().iter().cloned());
+    let picked: Vec<String> = chosen.read().iter().cloned().collect();
+    let summary = match picked.as_slice() {
+        [] => "Pick regions".to_owned(),
+        [one] => one.clone(),
+        [one, rest @ ..] => format!("{one} +{}", rest.len()),
+    };
+    let is_chosen = mode() == MODE_CHOSEN;
+
+    rsx! {
+        div { class: "flex items-center gap-2",
+            title: "Where rules with no regions of their own look",
+            span { class: "text-xs text-muted-foreground", "Regions" }
+            Choice {
+                value: mode(),
+                options,
+                class: "w-44",
+                on_pick: move |key: String| {
+                    match key.as_str() {
+                        MODE_PROFILE => save_regions(state, AuditRegions::ProfileDefault),
+                        MODE_ALL => save_regions(state, AuditRegions::AllEnabled),
+                        _ => {}
+                    }
+                    // For "Chosen regions", the effect saves once a region is picked.
+                    mode.set(key);
+                },
+            }
+            if is_chosen {
+                MultiSelect { values: chosen,
+                    MultiSelectTrigger { class: "w-40",
+                        span { class: "truncate", title: "{picked.join(\", \")}", "{summary}" }
+                    }
+                    MultiSelectContent { class: "w-48",
+                        MultiSelectGroup {
+                            for code in codes {
+                                MultiSelectOption { key: "{code}", value: code.clone(), class: "px-2 py-1.5 font-mono text-xs", "{code}" }
                             }
                         }
                     }
